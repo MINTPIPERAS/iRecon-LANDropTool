@@ -24,15 +24,18 @@ from typing import Annotated, Any, Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
-from irecon import browse, credentials, hostkeys, logs, scheduler
+from irecon import browse, credentials, hostkeys, logs, scheduler, usb
 from irecon.config import AppConfig, load_config, parse_schedule_time, save_config
 from irecon.transfer import (
+    ExportResult,
     TransferCancelled,
     TransferError,
     TransferResult,
     TreeResult,
+    export_file,
+    export_tree,
     scan_directory,
     upload_file,
     upload_tree,
@@ -77,10 +80,14 @@ class ServiceConfig:
 class TransferRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    host: str = Field(min_length=1, max_length=255)
+    # ``sftp`` keeps the original one-way upload behaviour; ``usb`` copies to
+    # a removable drive and ignores every SSH field.
+    target: Literal["sftp", "usb"] = "sftp"
+    usb_root: str | None = Field(default=None, max_length=32767)
+    host: str = Field(default="", max_length=255)
     port: int = Field(default=22, ge=1, le=65535)
-    username: str = Field(min_length=1, max_length=255)
-    remote_dir: str = Field(min_length=1, max_length=2048)
+    username: str = Field(default="", max_length=255)
+    remote_dir: str = Field(default="", max_length=2048)
     remote_name: str | None = Field(default=None, max_length=255)
     local_path: str = Field(min_length=1, max_length=32767)
     auth_method: Literal["key", "password"] = "key"
@@ -93,6 +100,15 @@ class TransferRequest(BaseModel):
     @field_validator("host", "username", "remote_dir", "local_path")
     @classmethod
     def reject_control_characters(cls, value: str) -> str:
+        if any(ord(character) < 32 for character in value):
+            raise ValueError("字段中不能包含控制字符")
+        return value.strip()
+
+    @field_validator("usb_root")
+    @classmethod
+    def normalize_usb_root(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         if any(ord(character) < 32 for character in value):
             raise ValueError("字段中不能包含控制字符")
         return value.strip()
@@ -113,6 +129,25 @@ class TransferRequest(BaseModel):
             raise ValueError("密码不能为空")
         return value
 
+    @model_validator(mode="after")
+    def require_target_fields(self) -> TransferRequest:
+        if self.target == "usb":
+            if not (self.usb_root or "").strip():
+                raise ValueError("导出到 U 盘需要选择 U 盘")
+            return self
+        missing = [
+            label
+            for label, value in (
+                ("IP 地址", self.host),
+                ("用户名", self.username),
+                ("保存位置", self.remote_dir),
+            )
+            if not value.strip()
+        ]
+        if missing:
+            raise ValueError(f"发送到电脑需要填写{'、'.join(missing)}")
+        return self
+
 
 class RetryRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -129,6 +164,12 @@ class HostKeyRequest(BaseModel):
 
 
 class ScanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(min_length=1, max_length=32767)
+
+
+class EjectRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     path: str = Field(min_length=1, max_length=32767)
@@ -195,6 +236,8 @@ class TransferTask:
             "source": self.source,
             "result": self.result,
             "request": {
+                "target": self.request.target,
+                "usb_root": self.request.usb_root,
                 "host": self.request.host,
                 "port": self.request.port,
                 "username": self.request.username,
@@ -236,7 +279,39 @@ class TransferManager:
             # Resolve once at task creation so a retry after midnight reuses the
             # same remote folder and can still resume its .part files.
             resolved_name = resolve_remote_name(request.remote_name, local_path)
+        drive = (
+            usb.ensure_removable_root(request.usb_root)
+            if request.target == "usb"
+            else None
+        )
         total = _source_total(request)
+        if request.target == "usb":
+            stored = request.model_copy(
+                update={
+                    "password": None,
+                    "remote_name": resolved_name,
+                    "usb_root": drive["path"] if drive else None,
+                }
+            )
+            task = TransferTask(
+                task_id=uuid.uuid4().hex,
+                request=stored,
+                total=total,
+                source=source,
+            )
+            with self._lock:
+                self._tasks[task.task_id] = task
+            task.publish(status="queued", phase="queued", message="等待导出")
+            self._executor.submit(self._run, task)
+            logger.info(
+                "导出任务入队 %s：%s → %s（U 盘）%s",
+                task.task_id,
+                local_path,
+                stored.usb_root,
+                "（文件夹）" if request.recursive else "",
+            )
+            return task
+
         if request.auth_method == "key" and request.private_key_path:
             if not Path(request.private_key_path).expanduser().is_file():
                 raise ValueError("指定的 SSH 私钥文件不存在")
@@ -290,6 +365,20 @@ class TransferManager:
             request = previous.request.model_copy(deep=True)
         if overwrite is not None:
             request = request.model_copy(update={"overwrite": overwrite})
+        if request.target == "usb":
+            drive = usb.ensure_removable_root(request.usb_root)
+            request = request.model_copy(update={"usb_root": drive["path"]})
+            task = TransferTask(
+                task_id=uuid.uuid4().hex,
+                request=request,
+                password=None,
+                total=_source_total(request),
+            )
+            with self._lock:
+                self._tasks[task.task_id] = task
+            task.publish(status="queued", phase="queued", message="等待重新导出")
+            self._executor.submit(self._run, task)
+            return task
         if request.auth_method == "password" and password is None:
             password = credentials.load_password(request.host, request.port, request.username)
         if request.auth_method == "password" and password is None:
@@ -337,7 +426,14 @@ class TransferManager:
     def _run(self, task: TransferTask) -> None:
         request = task.request
         started = time.monotonic()
-        task.publish(status="running", phase="connecting", message="正在连接远端")
+        is_usb = request.target == "usb"
+        activity = "正在导出" if is_usb else "正在传输"
+        failure_message = "导出失败" if is_usb else "传输失败"
+        task.publish(
+            status="running",
+            phase="checking" if is_usb else "connecting",
+            message="正在检查 U 盘" if is_usb else "正在连接远端",
+        )
 
         def report_progress(sent: int, total: int) -> None:
             now = time.monotonic()
@@ -346,7 +442,7 @@ class TransferManager:
             task.last_progress_time = now
             task.last_progress_sent = sent
             task.publish(status="running", phase="transferring", sent=sent, total=total,
-                         speed=max(0.0, speed), message="正在传输")
+                         speed=max(0.0, speed), message=activity)
 
         def report_file(rel_path: str, done: int, files_total: int) -> None:
             task.publish(status="running", current_file=rel_path,
@@ -359,54 +455,99 @@ class TransferManager:
                          verified=done, verify_total=total_bytes)
 
         try:
-            task.publish(phase="checking", message="检查续传状态")
-            trusted_hosts = hostkeys.known_hosts_path()
-            known_hosts = trusted_hosts if trusted_hosts.is_file() else None
-            if request.recursive:
-                tree_result = upload_tree(
-                    host=request.host, port=request.port, username=request.username,
-                    local_path=request.local_path, remote_dir=request.remote_dir,
-                    remote_name=request.remote_name,
-                    auth_method=request.auth_method,
-                    password=task.password,
-                    private_key_path=request.private_key_path,
-                    progress=report_progress, file_progress=report_file,
-                    verify_progress=report_verify,
-                    cancel=task.cancel_event, overwrite=request.overwrite,
-                    known_hosts_path=known_hosts,
-                )
-                failed = tree_result.failed_count
-                task.publish(
-                    status="partial" if failed else "succeeded",
-                    phase="partial" if failed else "completed",
-                    sent=tree_result.size, total=tree_result.size, speed=0.0,
-                    message=f"传输完成，{failed} 个文件失败" if failed else "传输完成",
-                    current_file=None,
-                    files_done=tree_result.ok_count,
-                    files_total=len(tree_result.files),
-                    result=_serialize_tree_result(tree_result),
-                )
+            if is_usb:
+                try:
+                    drive = usb.ensure_removable_root(request.usb_root)
+                except ValueError as exc:
+                    raise TransferError(str(exc), code="usb_missing") from exc
+                usb_root = str(drive["path"])
+                filesystem = str(drive.get("filesystem") or "")
+                if request.recursive:
+                    tree_result = export_tree(
+                        local_path=request.local_path,
+                        destination_root=usb_root,
+                        remote_name=request.remote_name,
+                        filesystem=filesystem,
+                        progress=report_progress,
+                        file_progress=report_file,
+                        cancel=task.cancel_event,
+                        overwrite=request.overwrite,
+                    )
+                    failed = tree_result.failed_count
+                    task.publish(
+                        status="partial" if failed else "succeeded",
+                        phase="partial" if failed else "completed",
+                        sent=tree_result.size, total=tree_result.size, speed=0.0,
+                        message=f"导出完成，{failed} 个文件失败" if failed else "导出完成",
+                        current_file=None,
+                        files_done=tree_result.ok_count,
+                        files_total=len(tree_result.files),
+                        result=_serialize_tree_result(tree_result),
+                    )
+                else:
+                    result = export_file(
+                        local_path=request.local_path,
+                        destination_root=usb_root,
+                        filesystem=filesystem,
+                        progress=report_progress,
+                        cancel=task.cancel_event,
+                        overwrite=request.overwrite,
+                    )
+                    task.publish(status="succeeded", phase="completed",
+                                 sent=result.size, total=result.size, speed=0.0,
+                                 message="导出完成",
+                                 result=_serialize_export_result(result))
             else:
-                result = upload_file(
-                    host=request.host, port=request.port, username=request.username,
-                    local_path=request.local_path, remote_dir=request.remote_dir,
-                    auth_method=request.auth_method,
-                    password=task.password,
-                    private_key_path=request.private_key_path, progress=report_progress,
-                    verify_progress=report_verify,
-                    cancel=task.cancel_event, overwrite=request.overwrite,
-                    known_hosts_path=known_hosts,
-                )
-                task.publish(status="succeeded", phase="completed", sent=result.size, total=result.size,
-                             speed=0.0, message="传输完成", result=_serialize_result(result))
+                task.publish(phase="checking", message="检查续传状态")
+                trusted_hosts = hostkeys.known_hosts_path()
+                known_hosts = trusted_hosts if trusted_hosts.is_file() else None
+                if request.recursive:
+                    tree_result = upload_tree(
+                        host=request.host, port=request.port, username=request.username,
+                        local_path=request.local_path, remote_dir=request.remote_dir,
+                        remote_name=request.remote_name,
+                        auth_method=request.auth_method,
+                        password=task.password,
+                        private_key_path=request.private_key_path,
+                        progress=report_progress, file_progress=report_file,
+                        verify_progress=report_verify,
+                        cancel=task.cancel_event, overwrite=request.overwrite,
+                        known_hosts_path=known_hosts,
+                    )
+                    failed = tree_result.failed_count
+                    task.publish(
+                        status="partial" if failed else "succeeded",
+                        phase="partial" if failed else "completed",
+                        sent=tree_result.size, total=tree_result.size, speed=0.0,
+                        message=f"传输完成，{failed} 个文件失败" if failed else "传输完成",
+                        current_file=None,
+                        files_done=tree_result.ok_count,
+                        files_total=len(tree_result.files),
+                        result=_serialize_tree_result(tree_result),
+                    )
+                else:
+                    result = upload_file(
+                        host=request.host, port=request.port, username=request.username,
+                        local_path=request.local_path, remote_dir=request.remote_dir,
+                        auth_method=request.auth_method,
+                        password=task.password,
+                        private_key_path=request.private_key_path, progress=report_progress,
+                        verify_progress=report_verify,
+                        cancel=task.cancel_event, overwrite=request.overwrite,
+                        known_hosts_path=known_hosts,
+                    )
+                    task.publish(status="succeeded", phase="completed", sent=result.size, total=result.size,
+                                 speed=0.0, message="传输完成", result=_serialize_result(result))
         except TransferCancelled as exc:
             task.publish(status="cancelled", phase="cancelled", message=str(exc), speed=0.0)
         except (TransferError, ValueError) as exc:
-            task.publish(status="failed", phase="failed", message="传输失败", error=str(exc),
-                         error_code=getattr(exc, "code", "transfer_failed"), speed=0.0)
+            task.publish(status="failed", phase="failed", message=failure_message, error=str(exc),
+                         error_code=getattr(
+                             exc, "code", "usb_missing" if is_usb else "transfer_failed"
+                         ), speed=0.0)
         except Exception as exc:
             logger.exception("Transfer task failed")
-            task.publish(status="failed", phase="failed", message="传输失败，请查看本机日志",
+            task.publish(status="failed", phase="failed", message=f"{failure_message}，请查看本机日志",
                          error=type(exc).__name__, error_code="internal_error", speed=0.0)
         finally:
             # Credentials live only for the duration of the task.
@@ -420,6 +561,11 @@ class TransferManager:
                 time.monotonic() - started,
                 f"，错误 {task.error_code or task.error}" if task.error else "",
             )
+
+
+def _serialize_export_result(result: ExportResult) -> dict[str, Any]:
+    return {"remote_path": result.target_path, "size": result.size,
+            "sha256": None, "resumed_from": result.resumed_from}
 
 
 def _serialize_result(result: TransferResult) -> dict[str, Any]:
@@ -800,6 +946,22 @@ def create_app(
         except OSError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/api/usb/drives", dependencies=protected)
+    async def usb_drives() -> dict[str, Any]:
+        try:
+            drives = await asyncio.to_thread(usb.list_removable_drives)
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"drives": drives, "reserve_bytes": usb.RESERVE_BYTES}
+
+    @app.post("/api/usb/eject", dependencies=protected)
+    async def usb_eject(payload: EjectRequest) -> dict[str, Any]:
+        try:
+            path = await asyncio.to_thread(usb.eject_drive, payload.path)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ejected": True, "path": path}
+
     @app.post("/api/transfers", status_code=202, dependencies=protected)
     async def create_transfer(payload: TransferRequest) -> dict[str, Any]:
         try:
@@ -1005,7 +1167,24 @@ def _schedule_argument(argv: list[str]) -> str | None:
     return argv[index + 1]
 
 
+def _ensure_console_streams() -> None:
+    """Give windowed builds usable standard streams.
+
+    PyInstaller's ``console=False`` build leaves ``sys.stdout``/``sys.stderr`` as
+    ``None``. uvicorn's default formatter calls ``sys.stdout.isatty()`` while it
+    configures logging, which turns startup into an ``AttributeError`` and
+    leaves the sidecar without an HTTP listener.
+    """
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    if sys.stdin is None:
+        sys.stdin = open(os.devnull, "r", encoding="utf-8")
+
+
 def run() -> None:
+    _ensure_console_streams()
     import uvicorn
 
     _bootstrap_logging()

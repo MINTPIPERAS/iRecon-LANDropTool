@@ -1196,3 +1196,184 @@ def test_past_one_shot_schedule_is_rejected(tmp_path, monkeypatch) -> None:
 
         assert response.status_code == 400
         assert "已经过去" in response.json()["detail"]
+
+
+def fake_usb_drive(root: Path, **overrides) -> dict:
+    drive = {
+        "path": str(root),
+        "letter": "F:",
+        "label": "TEST USB",
+        "filesystem": "NTFS",
+        "total": 32 * 1024**3,
+        "free": 16 * 1024**3,
+    }
+    drive.update(overrides)
+    return drive
+
+
+def test_usb_drives_endpoint_returns_drives_and_reserve(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(api.usb, "list_removable_drives", lambda: [fake_usb_drive(tmp_path)])
+
+    with make_client() as client:
+        response = client.get("/api/usb/drives", headers=HEADERS)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["drives"][0]["path"] == str(tmp_path)
+    assert body["reserve_bytes"] == api.usb.RESERVE_BYTES
+
+
+def test_usb_eject_endpoint_returns_normalized_path(monkeypatch) -> None:
+    monkeypatch.setattr(api.usb, "eject_drive", lambda path: "F:\\")
+
+    with make_client() as client:
+        response = client.post("/api/usb/eject", json={"path": "f:"}, headers=HEADERS)
+
+    assert response.status_code == 200
+    assert response.json() == {"ejected": True, "path": "F:\\"}
+
+
+def test_usb_eject_endpoint_surfaces_failures(monkeypatch) -> None:
+    def fail(path):
+        raise ValueError("U 盘正在被其他程序使用，请关闭相关文件后重试")
+
+    monkeypatch.setattr(api.usb, "eject_drive", fail)
+
+    with make_client() as client:
+        response = client.post("/api/usb/eject", json={"path": "f:"}, headers=HEADERS)
+
+    assert response.status_code == 400
+    assert "正在被其他程序使用" in response.json()["detail"]
+
+
+def test_usb_transfer_exports_a_file_without_ssh_fields(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "payload.bin"
+    source.write_bytes(b"payload")
+    target = tmp_path / "usb"
+    target.mkdir()
+    monkeypatch.setattr(api.usb, "list_removable_drives", lambda: [fake_usb_drive(target)])
+    manager = TransferManager(max_workers=1)
+    try:
+        with make_client(manager) as client:
+            response = client.post(
+                "/api/transfers",
+                json={"target": "usb", "usb_root": str(target), "local_path": str(source)},
+                headers=HEADERS,
+            )
+            assert response.status_code == 202
+            task_id = response.json()["id"]
+            snapshot = wait_for_status(client, task_id, {"succeeded"})
+
+            assert (target / "payload.bin").read_bytes() == b"payload"
+            assert snapshot["message"] == "导出完成"
+            assert snapshot["request"]["target"] == "usb"
+            assert snapshot["request"]["usb_root"] == str(target)
+            assert snapshot["request"]["host"] == ""
+            assert snapshot["result"]["remote_path"] == str(target / "payload.bin")
+    finally:
+        manager.close()
+
+
+def test_usb_transfer_resumes_from_partial_file(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "payload.bin"
+    source.write_bytes(b"payload")
+    target = tmp_path / "usb"
+    target.mkdir()
+    (target / "payload.bin.irecon.part").write_bytes(b"pay")
+    monkeypatch.setattr(api.usb, "list_removable_drives", lambda: [fake_usb_drive(target)])
+    manager = TransferManager(max_workers=1)
+    try:
+        with make_client(manager) as client:
+            task_id = client.post(
+                "/api/transfers",
+                json={"target": "usb", "usb_root": str(target), "local_path": str(source)},
+                headers=HEADERS,
+            ).json()["id"]
+            snapshot = wait_for_status(client, task_id, {"succeeded"})
+
+            assert (target / "payload.bin").read_bytes() == b"payload"
+            assert snapshot["result"]["resumed_from"] == 3
+    finally:
+        manager.close()
+
+
+def test_usb_directory_export_reports_partial_on_name_conflict(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "project"
+    source.mkdir()
+    (source / "a.txt").write_bytes(b"new-a")
+    (source / "b.txt").write_bytes(b"new-b")
+    target = tmp_path / "usb"
+    target.mkdir()
+    existing = target / "project-copy"
+    existing.mkdir()
+    (existing / "a.txt").write_bytes(b"old-a")
+    monkeypatch.setattr(api.usb, "list_removable_drives", lambda: [fake_usb_drive(target)])
+    manager = TransferManager(max_workers=1)
+    try:
+        with make_client(manager) as client:
+            task_id = client.post(
+                "/api/transfers",
+                json={
+                    "target": "usb",
+                    "usb_root": str(target),
+                    "local_path": str(source),
+                    "remote_name": "project-copy",
+                    "recursive": True,
+                },
+                headers=HEADERS,
+            ).json()["id"]
+            snapshot = wait_for_status(client, task_id, {"partial"})
+
+            assert (existing / "a.txt").read_bytes() == b"old-a"
+            assert (existing / "b.txt").read_bytes() == b"new-b"
+            assert snapshot["result"]["ok_count"] == 1
+            assert snapshot["result"]["failed_count"] == 1
+            assert snapshot["result"]["files"][0]["error_code"] == "target_exists"
+    finally:
+        manager.close()
+
+
+def test_usb_transfer_rejects_an_unlisted_drive(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "payload.bin"
+    source.write_bytes(b"payload")
+    target = tmp_path / "usb"
+    target.mkdir()
+    monkeypatch.setattr(api.usb, "list_removable_drives", lambda: [])
+
+    with make_client() as client:
+        response = client.post(
+            "/api/transfers",
+            json={"target": "usb", "usb_root": str(target), "local_path": str(source)},
+            headers=HEADERS,
+        )
+
+    assert response.status_code == 400
+    assert "未连接或不是可移动盘" in response.json()["detail"]
+
+
+def test_usb_request_requires_a_drive(tmp_path) -> None:
+    source = tmp_path / "payload.bin"
+    source.write_bytes(b"payload")
+
+    with make_client() as client:
+        response = client.post(
+            "/api/transfers",
+            json={"target": "usb", "local_path": str(source)},
+            headers=HEADERS,
+        )
+
+    assert response.status_code == 422
+
+
+def test_sftp_request_still_requires_connection_fields(tmp_path) -> None:
+    source = tmp_path / "payload.bin"
+    source.write_bytes(b"payload")
+
+    with make_client() as client:
+        response = client.post(
+            "/api/transfers",
+            json={"local_path": str(source)},
+            headers=HEADERS,
+        )
+
+    assert response.status_code == 422

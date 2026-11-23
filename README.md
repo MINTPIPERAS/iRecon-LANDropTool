@@ -1,6 +1,6 @@
 # iRecon
 
-Windows 局域网文件传输工具，采用 **Vue 3 + Tauri 2 桌面壳 + Python 本地传输服务**。桌面应用启动时会自动拉起 Python sidecar，通过带会话令牌的 loopback API 驱动 Paramiko 完成 SSH/SFTP 单文件传输，支持断点续传；新文件边传边算 SHA-256 并校验远端长度，续传文件做双端完整校验。
+Windows 局域网文件传输工具，采用 **Vue 3 + Tauri 2 桌面壳 + Python 本地传输服务**。桌面应用启动时会自动拉起 Python sidecar，通过带会话令牌的 loopback API 驱动 Paramiko 完成 SSH/SFTP 单文件传输，支持断点续传；新文件边传边算 SHA-256 并校验远端长度，续传文件做双端完整校验。也可以把同一批文件直接导出到 U 盘，不需要网络或对方电脑。
 
 ## 当前进度
 
@@ -14,6 +14,7 @@ Windows 局域网文件传输工具，采用 **Vue 3 + Tauri 2 桌面壳 + Pytho
 - 自定义文件选择器：近 8/24 小时筛选、修改/创建时间切换、时间升/降序、全选当前目录、多选文件夹自动命名。
 - 全局快捷键从配置读取（默认 `Ctrl+Alt+Space`），启动即注册，界面内可修改；被占用时降级为普通窗口操作。
 - 真实 SFTP 端到端测试：新传、断点续传、主机密钥拒绝与变更、覆盖保护、认证失败。
+- U 盘导出：自动识别可移动盘，显示卷标/文件系统/可用空间；导出前校验空间与同名冲突，完成后可安全弹出；`.irecon.part` 支持中断续传。
 - 已产出 Windows NSIS 安装包，sidecar 为 PyInstaller onedir；安装/启动/卸载全流程已实测。
 
 尚未包含：设备发现、代码签名、自动更新。
@@ -28,7 +29,7 @@ python -m pip install -e ".[dev]"
 npm run package
 ```
 
-产物：`src-tauri\target\release\bundle\nsis\iRecon_0.4.8_x64-setup.exe`（约 19 MB）。
+产物：`src-tauri\target\release\bundle\nsis\iRecon_0.5.0_x64-setup.exe`（约 19 MB）。
 
 从旧版 LANDrop 升级时，建议先卸载旧版；旧数据、凭据、计划任务的清理方法见[升级与旧版清理](docs/升级与清理旧版.md)。
 
@@ -86,7 +87,9 @@ python -m irecon.api.app
 | POST | `/api/hostkeys/probe` | 读取远端主机指纹 |
 | POST | `/api/hostkeys/trust` | 确认并保存指纹 |
 | GET/PUT/DELETE | `/api/credentials[/{username}]` | Windows 凭据管理器中的密码 |
-| POST | `/api/transfers` | 创建传输任务 |
+| POST | `/api/transfers` | 创建传输任务；`target=usb` 时导出到 U 盘 |
+| GET | `/api/usb/drives` | 列出可移动盘（卷标、文件系统、可用空间） |
+| POST | `/api/usb/eject` | 安全弹出指定 U 盘 |
 | GET | `/api/transfers/{id}` | 任务快照 |
 | GET | `/api/transfers/{id}/events` | SSE 进度，支持 `Last-Event-ID` 续接 |
 | POST | `/api/transfers/{id}/cancel` | 取消，保留远端 `.part` |
@@ -100,6 +103,7 @@ python -m irecon.api.app
 - 主机密钥采用 trust-on-first-use：未知主机直接拒绝连接，需用户在界面确认指纹后写入应用私有的 `known_hosts`；指纹变化时拒绝保存。
 - 应用私有 `known_hosts` 位于 `%APPDATA%\iRecon\known_hosts`，不修改用户的 `~/.ssh/known_hosts`。
 - 密码持久化仅通过 Windows Credential Manager。
+- U 盘导出只允许写入当前枚举出的可移动盘根目录，不能借 API 向任意路径写文件；安全弹出失败时不会强制卸载。
 - sidecar 被放入 Windows Job Object（kill-on-close），即使宿主进程崩溃或被强制结束，Python 子进程也会一并退出。
 
 ## 文档

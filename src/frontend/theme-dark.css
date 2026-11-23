@@ -39,10 +39,6 @@
   background: #0f1215;
 }
 
-:root[data-theme='dark'] .brand-mark {
-  background: #248a63;
-}
-
 :root[data-theme='dark'] .side-section-label,
 :root[data-theme='dark'] .section-kicker {
   color: #7c8790;
@@ -804,4 +800,18 @@
 
 :root[data-theme='dark'] .folder-batch-hint {
   color: #6fc9a3;
+}
+
+:root[data-theme='dark'] .usb-select:hover {
+  border-color: #365a4a;
+  background: #151a1f;
+}
+
+:root[data-theme='dark'] .usb-drive-select {
+  color: #d7dee5;
+}
+
+:root[data-theme='dark'] .usb-drive-select option {
+  background: #151a1f;
+  color: #d7dee5;
 }

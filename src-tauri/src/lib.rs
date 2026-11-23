@@ -110,6 +110,30 @@ fn open_logs() {
     }
 }
 
+/// Pick the tray PNG whose native pixel size matches the current DPI.
+///
+/// Windows scales the notification-area icon to `16 * scale_factor` physical
+/// pixels.  Handing it a 64px image makes the shell downscale it (and blur);
+/// these variants are rendered from the SVG at each native size instead.
+fn tray_icon_for_scale(scale_factor: f64) -> tauri::Result<tauri::image::Image<'static>> {
+    const ICONS: [(u32, &[u8]); 8] = [
+        (16, include_bytes!("../icons/tray-16.png")),
+        (20, include_bytes!("../icons/tray-20.png")),
+        (24, include_bytes!("../icons/tray-24.png")),
+        (28, include_bytes!("../icons/tray-28.png")),
+        (32, include_bytes!("../icons/tray-32.png")),
+        (36, include_bytes!("../icons/tray-36.png")),
+        (40, include_bytes!("../icons/tray-40.png")),
+        (48, include_bytes!("../icons/tray-48.png")),
+    ];
+    let target = (16.0 * scale_factor).round().clamp(16.0, 48.0) as u32;
+    let (_, bytes) = ICONS
+        .iter()
+        .min_by_key(|(size, _)| size.abs_diff(target))
+        .expect("tray icon variants are not empty");
+    tauri::image::Image::from_bytes(bytes)
+}
+
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
     let logs = MenuItem::with_id(app, "logs", "打开日志目录", true, None::<&str>)?;
@@ -138,8 +162,20 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
             }
         });
 
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
+    let scale_factor = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|monitor| monitor.scale_factor())
+        .unwrap_or(1.0);
+    match tray_icon_for_scale(scale_factor) {
+        Ok(icon) => builder = builder.icon(icon),
+        Err(error) => {
+            eprintln!("托盘图标加载失败：{error}");
+            if let Some(icon) = app.default_window_icon() {
+                builder = builder.icon(icon.clone());
+            }
+        }
     }
     let tray = builder.build(app)?;
     // Dropping the handle removes the icon, so keep it alive with the app.

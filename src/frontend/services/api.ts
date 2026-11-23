@@ -38,16 +38,18 @@ export type TransferResult = {
 }
 
 export type TransferRequest = {
-  host: string
-  port: number
-  username: string
-  remote_dir: string
+  target?: 'sftp' | 'usb'
+  usb_root?: string | null
+  host?: string
+  port?: number
+  username?: string
+  remote_dir?: string
   remote_name?: string | null
   local_path: string
-  auth_method: 'key' | 'password'
+  auth_method?: 'key' | 'password'
   password?: string
   private_key_path?: string | null
-  overwrite: boolean
+  overwrite?: boolean
   recursive?: boolean
   remember_password?: boolean
 }
@@ -105,6 +107,20 @@ export type FsRoot = {
   label: string
   path: string
   kind: string
+}
+
+export type UsbDrive = {
+  path: string
+  letter: string
+  label: string
+  filesystem: string
+  total: number
+  free: number
+}
+
+export type UsbDriveList = {
+  drives: UsbDrive[]
+  reserve_bytes: number
 }
 
 export type HostKeyInfo = {
@@ -310,6 +326,17 @@ export function listDirectory(path: string, limit = 20000) {
 
 export function listRoots() {
   return request<{ roots: FsRoot[] }>('/api/fs/roots')
+}
+
+export function listUsbDrives() {
+  return request<UsbDriveList>('/api/usb/drives')
+}
+
+export function ejectUsbDrive(path: string) {
+  return request<{ ejected: boolean; path: string }>('/api/usb/eject', {
+    method: 'POST',
+    body: JSON.stringify({ path }),
+  })
 }
 
 export function getLogs() {

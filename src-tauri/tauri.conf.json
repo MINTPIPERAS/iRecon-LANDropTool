@@ -1,6 +1,6 @@
 {
   "productName": "iRecon",
-  "version": "0.4.8",
+  "version": "0.5.0",
   "identifier": "com.irecon.desktop",
   "build": {
     "beforeDevCommand": "npm run dev -- --port 1424",
@@ -34,6 +34,13 @@
     "category": "Utility",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.ico"],
     "shortDescription": "Secure local network file transfer",
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "installerHooks": "nsis/hooks.nsh"
+      }
+    },
     "resources": {
       "sidecar/irecon-service/": "irecon-service/"
     }
