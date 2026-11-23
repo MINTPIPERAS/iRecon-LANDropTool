@@ -5,6 +5,7 @@ import { isRegistered, register, unregister } from '@tauri-apps/plugin-global-sh
 import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import FilePickerDialog from './components/FilePickerDialog.vue'
+import brandLogo from './assets/xmu-logo.svg'
 import { uniqueRemoteNames, type PickerConfirmResult, type PickerMode } from './picker'
 import {
   AlertCircle,
@@ -13,6 +14,7 @@ import {
   CheckCircle2,
   ChevronDown,
   CircleHelp,
+  Eject,
   File,
   FileText,
   Folder,
@@ -28,6 +30,7 @@ import {
   Sun,
   Trash2,
   Upload,
+  Usb,
   Wifi,
   X,
 } from '@lucide/vue'
@@ -56,7 +59,9 @@ import {
   deleteSchedule,
   defaultRemoteFolderName,
   defaultScheduleFolderName,
+  destinationTarget,
   devices,
+  ejectSelectedUsb,
   errorHint,
   fileName,
   form,
@@ -69,6 +74,7 @@ import {
   hotkeyLabel,
   hostKey,
   isLocked,
+  isUsbTask,
   lastError,
   logsInfo,
   openLogDirectory,
@@ -80,6 +86,7 @@ import {
   refreshAutostart,
   refreshLogs,
   refreshScheduleStatus,
+  refreshUsbDrives,
   removeSource,
   resetScheduleDraft,
   retryActive,
@@ -91,11 +98,13 @@ import {
   scheduleStatus,
   schedules,
   selectTask,
+  selectedUsbDrive,
   sendBlockReason,
   sendQueue,
   serviceMessage,
   serviceState,
   setAutostart,
+  setDestinationTarget,
   settings,
   switchDevice,
   syncLiveState,
@@ -103,6 +112,11 @@ import {
   tasks,
   toggleSchedule,
   updateSystemSettings,
+  usbCapacityError,
+  usbDrives,
+  usbError,
+  usbLoading,
+  usbRoot,
   validateRemoteName,
 } from './store/transfer'
 
@@ -133,6 +147,9 @@ const picker = ref<{
   title: string
 } | null>(null)
 const folderBatch = ref({ running: false, done: 0, total: 0 })
+const usbHint = ref<string | null>(null)
+const usbHintError = ref(false)
+const usbEjecting = ref(false)
 const WEEKDAY_LABELS = ['一', '二', '三', '四', '五', '六', '日']
 const draftModifiers = ref<string[]>([...DEFAULT_HOTKEY.modifiers])
 const draftKey = ref(DEFAULT_HOTKEY.key)
@@ -183,8 +200,39 @@ const serviceLabel = computed(() => {
   return '启动失败'
 })
 
-const setupComplete = computed(() =>
-  Boolean(form.host.trim() && form.username.trim() && form.remoteDir.trim()),
+const setupComplete = computed(() => {
+  if (destinationTarget.value === 'usb') {
+    return Boolean(usbRoot.value && !usbCapacityError.value)
+  }
+  return Boolean(form.host.trim() && form.username.trim() && form.remoteDir.trim())
+})
+
+const isUsbMode = computed(() => destinationTarget.value === 'usb')
+
+const destinationLabel = computed(() => {
+  if (isUsbMode.value) {
+    const drive = selectedUsbDrive.value
+    if (!drive) return usbRoot.value || '未选择 U 盘'
+    return `${drive.letter} ${drive.label || 'U 盘'}`
+  }
+  return form.remoteDir || '未设置'
+})
+
+const usbDriveMeta = computed(() => {
+  const drive = selectedUsbDrive.value
+  if (!drive) return ''
+  return `${drive.filesystem || '未知格式'} · 可用 ${formatBytes(drive.free)} / 共 ${formatBytes(
+    drive.total,
+  )}`
+})
+
+const sendActionLabel = computed(() => {
+  const verb = isUsbMode.value ? '开始导出' : '开始发送'
+  return queue.value.length ? `${verb} ${queue.value.length} 项` : verb
+})
+
+const folderNameLabel = computed(() =>
+  isUsbMode.value ? 'U 盘文件夹名' : '远端文件夹名',
 )
 
 const currentStep = computed(() => {
@@ -199,6 +247,11 @@ watch(form, () => {
   connectionHint.value = null
   connectionHintError.value = false
 }, { deep: true })
+
+// A newly inserted/selected drive replaces the previous eject confirmation.
+watch(usbRoot, (next, previous) => {
+  if (next && !previous) clearUsbHint()
+})
 
 function tone(task: { status: string }): 'green' | 'blue' | 'amber' | 'red' {
   if (task.status === 'succeeded') return 'green'
@@ -389,6 +442,40 @@ function openConnectionPanel() {
   void nextTick(() => {
     connectionSection.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   })
+}
+
+function chooseDestination(target: 'sftp' | 'usb') {
+  if (target === 'usb') showConnectionForm.value = false
+  usbHint.value = null
+  usbHintError.value = false
+  setDestinationTarget(target)
+}
+
+function clearUsbHint() {
+  usbHint.value = null
+  usbHintError.value = false
+}
+
+async function refreshDrives() {
+  usbHint.value = null
+  usbHintError.value = false
+  await refreshUsbDrives()
+}
+
+async function ejectUsbAt(path?: string) {
+  const target = path || usbRoot.value
+  if (!target) {
+    usbHintError.value = true
+    usbHint.value = '请先选择 U 盘'
+    return
+  }
+  usbEjecting.value = true
+  usbHint.value = null
+  usbHintError.value = false
+  const error = await ejectSelectedUsb(target)
+  usbEjecting.value = false
+  usbHintError.value = Boolean(error)
+  usbHint.value = error ?? '已安全弹出，可以拔出 U 盘'
 }
 
 async function addReceiver() {
@@ -696,7 +783,7 @@ onUnmounted(() => {
   <div class="app-frame">
     <aside class="sidebar">
       <div class="brand-row">
-        <div class="brand-mark"><ArrowDownToLine :size="18" stroke-width="2.4" /></div>
+        <div class="brand-mark"><img :src="brandLogo" alt="厦门大学 · iRecon" /></div>
         <span class="brand-name">iRecon</span>
       </div>
 
@@ -819,7 +906,7 @@ onUnmounted(() => {
           <div>
             <div class="eyebrow">局域网文件传输</div>
             <h1>传输任务</h1>
-            <p>把文件发送到同一网络里的另一台电脑。第一次使用请先添加接收电脑。</p>
+            <p>把文件发送到同一网络里的另一台电脑，或直接导出到 U 盘。第一次使用请先添加接收电脑。</p>
           </div>
         </section>
 
@@ -840,6 +927,10 @@ onUnmounted(() => {
             <li><span class="step-index">3</span><span><strong>开始发送</strong>：点绿色「开始发送」按钮，等待进度到 100%。</span></li>
           </ol>
           <div class="help-section">
+            <h3>没有接收电脑？直接导出到 U 盘</h3>
+            <p>插入 U 盘后，在「发送文件」顶部切到「导出到 U 盘」，选择一个可移动盘即可把同一批文件复制到 U 盘。导出完成后先点「安全弹出 U 盘」，再拔出 U 盘。</p>
+          </div>
+          <div class="help-section">
             <h3>连不上对方电脑？</h3>
             <ul>
               <li>确认两台电脑连接在同一个网络。</li>
@@ -854,7 +945,7 @@ onUnmounted(() => {
           </div>
         </section>
 
-        <section v-if="showConnectionForm || !form.host" ref="connectionSection" class="send-panel">
+        <section v-if="showConnectionForm || (!form.host && !isUsbMode)" ref="connectionSection" class="send-panel">
           <div class="panel-heading">
             <div class="panel-title-group">
               <span class="panel-icon"><KeyRound :size="17" /></span>
@@ -1097,9 +1188,20 @@ onUnmounted(() => {
               <span class="panel-icon"><Upload :size="17" /></span>
               <div><h2>发送文件</h2><p>按下面 3 步操作即可</p></div>
             </div>
-            <button class="inline-action" title="接收电脑设置" @click="openConnectionPanel">
+            <button v-if="!isUsbMode" class="inline-action" title="接收电脑设置" @click="openConnectionPanel">
               <Settings2 :size="14" />接收电脑设置
             </button>
+          </div>
+          <div class="destination-switch">
+            <div class="auth-toggle">
+              <button :class="{ active: !isUsbMode }" :disabled="isLocked" @click="chooseDestination('sftp')">发送到电脑</button>
+              <button :class="{ active: isUsbMode }" :disabled="isLocked" @click="chooseDestination('usb')">
+                <Usb :size="13" />导出到 U 盘
+              </button>
+            </div>
+            <span class="field-hint">
+              {{ isUsbMode ? '文件直接写入 U 盘，不需要网络' : '通过 SSH 发送到已配置的接收电脑' }}
+            </span>
           </div>
           <div class="step-strip">
             <div class="step-item" :class="{ active: currentStep === 1, done: queue.length > 0 }">
@@ -1113,11 +1215,11 @@ onUnmounted(() => {
               <span class="step-index">
                 <CheckCircle2 v-if="setupComplete" :size="14" />
                 <template v-else>2</template>
-              </span><span>选择接收电脑</span>
+              </span><span>{{ isUsbMode ? '选择 U 盘' : '选择接收电脑' }}</span>
             </div>
             <span class="step-connector"></span>
             <div class="step-item" :class="{ active: currentStep === 3 }">
-              <span class="step-index">3</span><span>开始发送</span>
+              <span class="step-index">3</span><span>{{ isUsbMode ? '开始导出' : '开始发送' }}</span>
             </div>
           </div>
           <div class="send-controls">
@@ -1135,7 +1237,7 @@ onUnmounted(() => {
               </button>
             </div>
             <div class="control-divider"><span></span></div>
-            <button class="device-select" @click="openConnectionPanel">
+            <button v-if="!isUsbMode" class="device-select" @click="openConnectionPanel">
               <span class="device-select-icon"><Laptop :size="18" /></span>
               <span class="device-select-copy">
                 <small>第 2 步 · 发送到</small>
@@ -1143,15 +1245,48 @@ onUnmounted(() => {
               </span>
               <ChevronDown :size="16" class="muted-icon" />
             </button>
+            <div v-else class="device-select usb-select">
+              <span class="device-select-icon"><Usb :size="18" /></span>
+              <span class="device-select-copy">
+                <small>第 2 步 · 导出到</small>
+                <select
+                  v-model="usbRoot"
+                  class="usb-drive-select"
+                  :disabled="isLocked || usbLoading"
+                  @change="clearUsbHint"
+                >
+                  <option value="">
+                    {{ usbLoading ? '正在读取 U 盘…' : (usbDrives.length ? '选择 U 盘' : '未检测到 U 盘') }}
+                  </option>
+                  <option v-for="drive in usbDrives" :key="drive.path" :value="drive.path">
+                    {{ drive.letter }} {{ drive.label || 'U 盘' }} · 可用 {{ formatBytes(drive.free) }}
+                  </option>
+                </select>
+              </span>
+              <button
+                class="icon-button small"
+                title="刷新 U 盘列表"
+                aria-label="刷新 U 盘列表"
+                :disabled="usbLoading || isLocked"
+                @click="refreshDrives"
+              >
+                <RefreshCw :size="14" :class="{ spinning: usbLoading }" />
+              </button>
+            </div>
             <button class="primary-button send-action" :disabled="!canSend" @click="sendQueue">
-              <Upload :size="16" />{{ queue.length ? `开始发送 ${queue.length} 项` : '开始发送' }}
+              <Usb v-if="isUsbMode" :size="16" /><Upload v-else :size="16" />{{ sendActionLabel }}
             </button>
           </div>
           <p class="send-hint" :class="{ ready: canSend }">
             <CheckCircle2 v-if="canSend" :size="13" />
             <AlertCircle v-else :size="13" />
             <span v-if="sendBlockReason">{{ sendBlockReason }}</span>
-            <span v-else>将发送到 {{ form.deviceName || form.host }}</span>
+            <span v-else>{{ isUsbMode ? '将导出到' : '将发送到' }} {{ isUsbMode ? destinationLabel : (form.deviceName || form.host) }}</span>
+          </p>
+          <p v-if="isUsbMode && (usbError || usbHint || usbDriveMeta)" class="send-hint" :class="{ ready: !usbError && !usbHintError && (usbHint || usbDriveMeta) }">
+            <AlertCircle v-if="usbError || usbHintError" :size="13" />
+            <CheckCircle2 v-else :size="13" />
+            <span>{{ usbError || usbHint || usbDriveMeta }}</span>
           </p>
           <p v-if="folderBatch.running" class="send-hint folder-batch-hint">
             <RefreshCw :size="13" class="spinning" />
@@ -1163,7 +1298,7 @@ onUnmounted(() => {
                 {{ queue.length }} 项<template v-if="queueSummary.size"> · {{ formatBytes(queueSummary.size) }}</template>
               </span>
               <span class="queue-head-actions">
-                <button v-if="batch.running" class="inline-action danger" @click="cancelQueue">取消发送</button>
+                <button v-if="batch.running" class="inline-action danger" @click="cancelQueue">{{ isUsbMode ? '取消导出' : '取消发送' }}</button>
                 <button v-else class="inline-action" @click="clearQueue">清空列表</button>
               </span>
             </div>
@@ -1176,13 +1311,13 @@ onUnmounted(() => {
                 <span class="queue-copy">
                   <strong>{{ fileName(item.path) }}</strong>
                   <small :title="item.kind === 'folder' ? item.remoteName : undefined">
-                    <template v-if="item.kind === 'folder'">{{ item.fileCount }} 个文件 · {{ formatBytes(item.size) }} · 远端：{{ item.remoteName || '默认' }}</template>
+                    <template v-if="item.kind === 'folder'">{{ item.fileCount }} 个文件 · {{ formatBytes(item.size) }} · {{ isUsbMode ? 'U盘文件夹' : '远端' }}：{{ item.remoteName || '默认' }}</template>
                     <template v-else>{{ item.path }}</template>
                     <template v-if="item.error"> · {{ item.error }}</template>
                   </small>
                 </span>
                 <span v-if="!batch.running" class="queue-row-actions">
-                  <button v-if="item.kind === 'folder'" class="icon-button small" title="修改远端文件夹名" aria-label="修改远端文件夹名" @click="editFolderName(item)">
+                  <button v-if="item.kind === 'folder'" class="icon-button small" :title="isUsbMode ? '修改 U 盘文件夹名' : '修改远端文件夹名'" :aria-label="isUsbMode ? '修改 U 盘文件夹名' : '修改远端文件夹名'" @click="editFolderName(item)">
                     <Settings2 :size="13" />
                   </button>
                   <button class="icon-button small" title="从列表移除" aria-label="从列表移除" @click="removeSource(item.key)">
@@ -1192,20 +1327,33 @@ onUnmounted(() => {
               </div>
             </div>
             <div v-if="batch.running || batchMessage" class="queue-foot">
-              <span v-if="batch.running">正在发送 {{ Math.min(batch.done + 1, batch.total) }}/{{ batch.total }}</span>
+              <span v-if="batch.running">正在{{ isUsbMode ? '导出' : '发送' }} {{ Math.min(batch.done + 1, batch.total) }}/{{ batch.total }}</span>
               <span v-else>{{ batchMessage }}</span>
               <button
                 v-if="!batch.running && hasTargetConflicts"
                 class="primary-button queue-overwrite"
                 @click="retryFailedWithOverwrite"
-              ><RefreshCw :size="16" />覆盖并重发</button>
+              ><RefreshCw :size="16" />{{ isUsbMode ? '覆盖并重新导出' : '覆盖并重发' }}</button>
             </div>
           </div>
           <div class="destination-row">
-            <span>保存到</span><code>{{ form.remoteDir || '未设置' }}</code>
-            <button class="inline-action" title="更改保存位置" @click="openConnectionPanel"><Settings2 :size="13" />更改</button>
-            <span class="destination-spacer"></span>
-            <LockKeyhole :size="13" /><span>加密传输</span>
+            <template v-if="isUsbMode">
+              <Usb :size="13" /><span>导出到</span><code>{{ destinationLabel }}</code>
+              <button class="inline-action" title="刷新 U 盘列表" :disabled="usbLoading || isLocked" @click="refreshDrives">
+                <RefreshCw :size="13" />刷新
+              </button>
+              <button class="inline-action" title="安全弹出 U 盘" :disabled="!usbRoot || isLocked || usbEjecting" @click="ejectUsbAt()">
+                <Eject :size="13" />{{ usbEjecting ? '正在弹出…' : '安全弹出' }}
+              </button>
+              <span class="destination-spacer"></span>
+              <span>直接写入 U 盘</span>
+            </template>
+            <template v-else>
+              <span>保存到</span><code>{{ form.remoteDir || '未设置' }}</code>
+              <button class="inline-action" title="更改保存位置" @click="openConnectionPanel"><Settings2 :size="13" />更改</button>
+              <span class="destination-spacer"></span>
+              <LockKeyhole :size="13" /><span>加密传输</span>
+            </template>
           </div>
         </section>
 
@@ -1225,11 +1373,11 @@ onUnmounted(() => {
               </small>
             </div>
             <div class="active-actions">
-              <button v-if="selectedTask.status === 'running' || selectedTask.status === 'queued'" class="inline-action danger" @click="cancelActive">停止发送</button>
+              <button v-if="selectedTask.status === 'running' || selectedTask.status === 'queued'" class="inline-action danger" @click="cancelActive">{{ isUsbTask(selectedTask) ? '停止导出' : '停止发送' }}</button>
               <button v-if="selectedTask.status === 'failed' || selectedTask.status === 'cancelled' || selectedTask.status === 'partial'" class="inline-action retry-action" :disabled="busy" @click="retryActive()">
-                <RefreshCw :size="14" />重新发送
+                <RefreshCw :size="14" />{{ isUsbTask(selectedTask) ? '重新导出' : '重新发送' }}
               </button>
-              <button v-if="selectedTask.status === 'failed' || selectedTask.status === 'cancelled' || selectedTask.status === 'partial'" class="inline-action retry-action" :disabled="busy" title="覆盖远端同名文件后重试" @click="retryActive(true)">
+              <button v-if="selectedTask.status === 'failed' || selectedTask.status === 'cancelled' || selectedTask.status === 'partial'" class="inline-action retry-action" :disabled="busy" :title="isUsbTask(selectedTask) ? '覆盖 U 盘同名文件后重试' : '覆盖远端同名文件后重试'" @click="retryActive(true)">
                 <RefreshCw :size="14" />覆盖重试
               </button>
             </div>
@@ -1260,6 +1408,14 @@ onUnmounted(() => {
               <span v-if="selectedTask.result.sha256">文件校验值：<code>{{ selectedTask.result.sha256 }}</code></span>
               <span v-if="selectedTask.result.resumed_from">从上次中断处继续（已传 {{ formatBytes(selectedTask.result.resumed_from) }}）</span>
             </template>
+            <button
+              v-if="isUsbTask(selectedTask) && selectedTask.status === 'succeeded'"
+              class="inline-action"
+              :disabled="usbEjecting || isLocked"
+              @click="ejectUsbAt(selectedTask.request.usb_root || undefined)"
+            >
+              <Eject :size="13" />{{ usbEjecting ? '正在弹出…' : '安全弹出 U 盘' }}
+            </button>
           </div>
         </section>
 
@@ -1272,13 +1428,13 @@ onUnmounted(() => {
           <div class="overview-metrics">
             <div><strong>{{ tasks.length }}</strong><span>总任务</span></div><i></i>
             <div><strong>{{ tasks.filter(t => t.status === 'succeeded').length }}</strong><span>已完成</span></div><i></i>
-            <div><strong>{{ formatBytes(totalSent) }}</strong><span>累计发送</span></div>
+            <div><strong>{{ formatBytes(totalSent) }}</strong><span>累计传输</span></div>
           </div>
         </section>
 
         <section class="transfer-table">
           <div class="table-header"><span>文件</span><span>状态</span><span>大小</span></div>
-          <div v-if="!recentTasks.length" class="empty-row">还没有发送记录。选择文件后点「开始发送」即可。</div>
+          <div v-if="!recentTasks.length" class="empty-row">还没有传输记录。选择文件后点「开始发送」或「开始导出」即可。</div>
           <button v-for="task in recentTasks" :key="task.id" class="transfer-row" @click="selectTask(task.id)">
             <div class="file-cell">
               <span class="file-icon" :class="tone(task)"><File :size="17" /></span>
@@ -1301,16 +1457,16 @@ onUnmounted(() => {
           </button>
           <div class="table-footer">
             <span>最近 {{ recentTasks.length }} 条记录</span>
-            <span>{{ form.remoteDir || '未设置保存位置' }}</span>
+            <span>{{ isUsbMode ? destinationLabel : (form.remoteDir || '未设置保存位置') }}</span>
           </div>
         </section>
 
         <footer class="bottom-info">
           <div class="network-info">
-            <Wifi :size="15" /><span>文件只在你和对方电脑之间传输</span>
+            <Wifi :size="15" /><span>{{ isUsbMode ? '文件只在本机和 U 盘之间复制' : '文件只在你和对方电脑之间传输' }}</span>
             <span class="info-separator">·</span><span>{{ serviceState === 'ready' ? '应用运行正常' : '应用未就绪' }}</span>
           </div>
-          <span class="version-button">v0.4.8</span>
+          <span class="version-button">v0.5.0</span>
         </footer>
       </div>
     </main>
@@ -1320,12 +1476,12 @@ onUnmounted(() => {
     <div v-if="folderDialog" class="modal-backdrop" @click.self="closeFolderDialog">
       <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="folder-dialog-title">
         <div class="modal-head">
-          <h3 id="folder-dialog-title">{{ folderDialog.mode === 'rename' ? '修改远端文件夹名' : '远端文件夹名' }}</h3>
+          <h3 id="folder-dialog-title">{{ folderDialog.mode === 'rename' ? `修改${folderNameLabel}` : folderNameLabel }}</h3>
           <button class="text-button" title="关闭" aria-label="关闭" @click="closeFolderDialog"><X :size="16" /></button>
         </div>
         <p class="modal-copy">本地文件夹：<code>{{ fileName(folderDialog.path) }}</code></p>
         <label class="field">
-          <span>远端文件夹名</span>
+          <span>{{ folderNameLabel }}</span>
           <input
             ref="folderDialogInput"
             v-model="folderDialogName"

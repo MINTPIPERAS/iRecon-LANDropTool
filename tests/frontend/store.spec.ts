@@ -22,6 +22,7 @@ const fetchMock = vi.fn()
 describe('transfer store', () => {
   beforeEach(() => {
     vi.resetModules()
+    localStorage.clear()
     fetchMock.mockReset()
     serviceStatus.mockReset()
     serviceStatus.mockResolvedValue({ baseUrl: 'http://127.0.0.1:1234', token: 't'.repeat(48) })
@@ -1055,5 +1056,149 @@ describe('transfer store', () => {
     const body = JSON.parse(fetchMock.mock.calls.at(-1)[1].body)
     expect(body.devices).toEqual([])
     expect(body.active_device_id).toBe('')
+  })
+
+  it('builds a USB export payload without SSH fields', async () => {
+    const store = await import('../../src/frontend/store/transfer')
+    store.destinationTarget.value = 'usb'
+    store.usbRoot.value = 'F:\\'
+
+    const payload = store.transferPayload({
+      path: 'C:/tmp/a.bin',
+      kind: 'file',
+      size: 10,
+      fileCount: 1,
+    })
+
+    expect(payload).toMatchObject({
+      target: 'usb',
+      usb_root: 'F:\\',
+      local_path: 'C:/tmp/a.bin',
+      recursive: false,
+    })
+    expect(payload.host).toBeUndefined()
+    expect(payload.username).toBeUndefined()
+    expect(payload.password).toBeUndefined()
+  })
+
+  it('validates the USB selection and free space before exporting', async () => {
+    const store = await import('../../src/frontend/store/transfer')
+    store.serviceState.value = 'ready'
+    store.destinationTarget.value = 'usb'
+    store.queue.value = [
+      { key: 'c:/a.bin', path: 'C:/a.bin', kind: 'file', size: 10, fileCount: 1 },
+    ]
+
+    expect(store.sendBlockReason.value).toContain('请插入 U 盘')
+
+    store.usbRoot.value = 'F:\\'
+    store.usbDrives.value = [
+      { path: 'F:\\', letter: 'F:', label: 'USB', filesystem: 'exFAT', total: 1000, free: 10 },
+    ]
+    expect(store.sendBlockReason.value).toContain('空间不足')
+    expect(store.canSend.value).toBe(false)
+
+    store.usbDrives.value = [
+      {
+        path: 'F:\\',
+        letter: 'F:',
+        label: 'USB',
+        filesystem: 'exFAT',
+        total: 1024 ** 3,
+        free: 512 * 1024 ** 2,
+      },
+    ]
+    expect(store.sendBlockReason.value).toBe('')
+    expect(store.canSend.value).toBe(true)
+  })
+
+  it('refreshes USB drives, keeps the selection and auto-selects a single drive', async () => {
+    const store = await import('../../src/frontend/store/transfer')
+    store.serviceState.value = 'ready'
+    store.usbRoot.value = 'F:\\'
+    store.usbDrives.value = [
+      { path: 'F:\\', letter: 'F:', label: 'USB', filesystem: 'exFAT', total: 100, free: 50 },
+    ]
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          drives: [
+            { path: 'F:\\', letter: 'F:', label: 'USB', filesystem: 'exFAT', total: 100, free: 50 },
+          ],
+          reserve_bytes: 10,
+        }),
+        { status: 200 },
+      ),
+    )
+    await store.refreshUsbDrives()
+
+    expect(store.usbRoot.value).toBe('F:\\')
+    expect(store.usbReserveBytes.value).toBe(10)
+
+    store.usbRoot.value = ''
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          drives: [
+            { path: 'F:\\', letter: 'F:', label: 'USB', filesystem: 'exFAT', total: 100, free: 50 },
+          ],
+          reserve_bytes: 10,
+        }),
+        { status: 200 },
+      ),
+    )
+    await store.refreshUsbDrives()
+
+    expect(store.usbRoot.value).toBe('F:\\')
+  })
+
+  it('clears a disconnected drive and explains why', async () => {
+    const store = await import('../../src/frontend/store/transfer')
+    store.serviceState.value = 'ready'
+    store.usbRoot.value = 'F:\\'
+    store.usbDrives.value = [
+      { path: 'F:\\', letter: 'F:', label: 'USB', filesystem: 'exFAT', total: 100, free: 50 },
+    ]
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ drives: [], reserve_bytes: 10 }), { status: 200 }),
+    )
+    await store.refreshUsbDrives()
+
+    expect(store.usbRoot.value).toBe('')
+    expect(store.usbError.value).toContain('已断开')
+  })
+
+  it('ejects the selected drive and clears the selection', async () => {
+    const store = await import('../../src/frontend/store/transfer')
+    store.serviceState.value = 'ready'
+    store.usbRoot.value = 'F:\\'
+    store.usbDrives.value = [
+      { path: 'F:\\', letter: 'F:', label: 'USB', filesystem: 'exFAT', total: 100, free: 50 },
+    ]
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ ejected: true, path: 'F:\\' }), { status: 200 }),
+    )
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ drives: [], reserve_bytes: 10 }), { status: 200 }),
+    )
+    const error = await store.ejectSelectedUsb()
+
+    expect(error).toBeNull()
+    expect(store.usbRoot.value).toBe('')
+    expect(store.usbDrives.value).toEqual([])
+  })
+
+  it('labels USB tasks as export tasks', async () => {
+    const store = await import('../../src/frontend/store/transfer')
+    const task = snapshot('usb-task', 'running', { target: 'usb' })
+
+    expect(store.phaseLabel(task)).toBe('正在导出')
+    expect(store.isUsbTask(task)).toBe(true)
+    expect(store.phaseLabel(snapshot('sftp-task', 'running', {}))).toBe('正在发送')
+    expect(store.errorHint('insufficient_space')).toContain('空间不足')
+    expect(store.errorHint('usb_removed')).toContain('U 盘已断开')
   })
 })

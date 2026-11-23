@@ -5,12 +5,14 @@ import {
   cancelTransfer,
   createTransfer,
   credentialStatus,
+  ejectUsbDrive,
   ensureService,
   getConfig,
   getLogs,
   getScheduleStatus,
   getTransfer,
   listTransfers,
+  listUsbDrives,
   openLogDir,
   probeHostKey,
   putConfig,
@@ -30,9 +32,23 @@ import {
   type ScheduleStatus,
   type TransferRequest,
   type TransferSnapshot,
+  type UsbDrive,
 } from '../services/api'
 
 export type ServiceState = 'connecting' | 'ready' | 'error'
+
+export type DestinationTarget = 'sftp' | 'usb'
+
+const DESTINATION_STORAGE_KEY = 'irecon-destination'
+
+function storedDestinationTarget(): DestinationTarget {
+  try {
+    if (typeof localStorage === 'undefined') return 'sftp'
+    return localStorage.getItem(DESTINATION_STORAGE_KEY) === 'usb' ? 'usb' : 'sftp'
+  } catch {
+    return 'sftp'
+  }
+}
 
 export type Hotkey = {
   modifiers: string[]
@@ -114,6 +130,12 @@ const EMPTY_BATCH: BatchState = {
 
 export const serviceState = ref<ServiceState>('connecting')
 export const serviceMessage = ref('正在启动本机传输服务')
+export const destinationTarget = ref<DestinationTarget>(storedDestinationTarget())
+export const usbDrives = ref<UsbDrive[]>([])
+export const usbRoot = ref('')
+export const usbLoading = ref(false)
+export const usbError = ref<string | null>(null)
+export const usbReserveBytes = ref(64 * 1024 * 1024)
 export const form = reactive<ConnectionForm>({ ...EMPTY_FORM })
 export const hotkey = ref<Hotkey>({ ...DEFAULT_HOTKEY, modifiers: [...DEFAULT_HOTKEY.modifiers] })
 export const tasks = ref<TransferSnapshot[]>([])
@@ -179,15 +201,36 @@ export const isLocked = computed(() => {
 })
 
 export const canSend = computed(() => {
-  return Boolean(
-    queue.value.length &&
-      form.host.trim() &&
-      form.username.trim() &&
-      form.remoteDir.trim() &&
-      !isLocked.value &&
-      !busy.value &&
-      serviceState.value === 'ready',
-  )
+  if (
+    !queue.value.length ||
+    isLocked.value ||
+    busy.value ||
+    serviceState.value !== 'ready'
+  ) {
+    return false
+  }
+  if (destinationTarget.value === 'usb') {
+    return Boolean(usbRoot.value && !usbCapacityError.value)
+  }
+  return Boolean(form.host.trim() && form.username.trim() && form.remoteDir.trim())
+})
+
+export const selectedUsbDrive = computed(
+  () => usbDrives.value.find(drive => drive.path === usbRoot.value) ?? null,
+)
+
+/** Client-side preflight; the backend repeats the same check at task start. */
+export const usbCapacityError = computed(() => {
+  if (destinationTarget.value !== 'usb') return ''
+  if (!usbRoot.value) return '请插入 U 盘并选择一个可移动盘'
+  if (!selectedUsbDrive.value) return '所选 U 盘已断开，请重新选择'
+  const needed = queue.value.reduce((sum, item) => sum + item.size, 0)
+  if (needed && selectedUsbDrive.value.free < needed + usbReserveBytes.value) {
+    return `U 盘空间不足：需要约 ${formatBytes(needed)}，当前可用 ${formatBytes(
+      selectedUsbDrive.value.free,
+    )}`
+  }
+  return ''
 })
 
 /** First invalid folder name in the queue, if any. */
@@ -209,6 +252,11 @@ export const sendBlockReason = computed(() => {
   if (busy.value) return '正在处理，请稍候'
   if (!queue.value.length) return '请添加文件或文件夹；两者可以一起添加'
   if (invalidQueueRemoteName.value) return invalidQueueRemoteName.value
+  if (destinationTarget.value === 'usb') {
+    if (!usbRoot.value) return '请插入 U 盘并选择一个可移动盘'
+    if (usbCapacityError.value) return usbCapacityError.value
+    return ''
+  }
   if (!form.host.trim()) return '请先填写对方电脑的 IP 地址'
   if (!form.username.trim()) return '请先填写对方电脑的用户名'
   if (!form.remoteDir.trim()) return '请先设置文件保存位置'
@@ -246,16 +294,16 @@ export function defaultScheduleFolderName(path: string): string {
 /** Return a user-facing error for an invalid remote folder name. */
 export function validateRemoteName(raw: string, allowDateToken = false): string | null {
   let name = raw.trim()
-  if (!name) return '请输入远端文件夹名'
+  if (!name) return '请输入文件夹名'
   if (allowDateToken) name = name.split('{date}').join('2000-01-01')
-  if (name.length > 255) return '远端文件夹名不能超过 255 个字符'
-  if (name === '.' || name === '..') return '远端文件夹名不能是 . 或 ..'
-  if (/[\\/]/.test(name)) return '远端文件夹名不能包含 / 或 \\'
-  if (/[\u0000-\u001f]/.test(name)) return '远端文件夹名不能包含控制字符'
-  if (/[<>:"|?*]/.test(name)) return '远端文件夹名不能包含 < > : " | ? *'
-  if (name.endsWith('.')) return '远端文件夹名不能以点结尾'
+  if (name.length > 255) return '文件夹名不能超过 255 个字符'
+  if (name === '.' || name === '..') return '文件夹名不能是 . 或 ..'
+  if (/[\\/]/.test(name)) return '文件夹名不能包含 / 或 \\'
+  if (/[\u0000-\u001f]/.test(name)) return '文件夹名不能包含控制字符'
+  if (/[<>:"|?*]/.test(name)) return '文件夹名不能包含 < > : " | ? *'
+  if (name.endsWith('.')) return '文件夹名不能以点结尾'
   if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i.test(name)) {
-    return '远端文件夹名不能使用 Windows 保留名称'
+    return '文件夹名不能使用 Windows 保留名称'
   }
   return null
 }
@@ -409,14 +457,15 @@ export function phaseLabel(task: TransferSnapshot): string {
   if (task.status === 'partial') return '部分完成'
   if (task.status === 'failed') return '失败'
   if (task.status === 'cancelled') return '已取消'
-  if (task.status === 'queued') return '等待发送'
+  const usb = task.request?.target === 'usb'
+  if (task.status === 'queued') return usb ? '等待导出' : '等待发送'
   switch (task.phase) {
     case 'connecting':
-      return '正在连接对方电脑'
+      return usb ? '正在检查 U 盘' : '正在连接对方电脑'
     case 'checking':
-      return '检查断点'
+      return usb ? '正在检查 U 盘' : '检查断点'
     case 'transferring':
-      return '正在发送'
+      return usb ? '正在导出' : '正在发送'
     case 'verifying':
       return '正在核对文件'
     case 'partial':
@@ -426,18 +475,29 @@ export function phaseLabel(task: TransferSnapshot): string {
   }
 }
 
+/** True when a task writes to a removable drive rather than SFTP. */
+export function isUsbTask(task: TransferSnapshot): boolean {
+  return task.request?.target === 'usb'
+}
+
 const ERROR_HINTS: Record<string, string> = {
   auth_failed: '登录对方电脑失败，请检查用户名、密码或密钥文件是否正确。',
   host_key_changed: '对方电脑的身份和上次不一致，已停止发送。请重新验证对方电脑身份。',
   timeout: '连接对方电脑超时，请确认两台电脑在同一个网络，并且对方已允许远程连接。',
   network_error: '网络连接中断了，请检查网络后点「重新发送」。',
   remote_io: '对方电脑上的文件操作失败，请检查目标目录是否存在、是否有写入权限或磁盘空间不足。',
-  target_exists: '对方电脑上已经有同名文件。可以点「覆盖重试」或「覆盖并重发」。',
-  verify_failed: '文件发送后核对不一致，请点「重新发送」再试一次。',
-  state_conflict: '对方电脑上还有上次未完成的临时文件，请稍后再试。',
-  local_changed: '文件在发送过程中被修改了，请重新选择文件。',
+  target_exists: '目标位置已经有同名文件。可以点「覆盖重试」或「覆盖并重发」。',
+  verify_failed: '文件写入后核对长度不一致，请点「重新发送」再试一次。',
+  state_conflict: '目标位置还有上次未完成的临时文件，请稍后再试。',
+  local_changed: '文件在传输过程中被修改了，请重新选择文件。',
   publish_failed: '文件已传完，但保存到最终位置时失败，请重试。',
   internal_error: '应用内部出错了，请打开日志查看详细信息。',
+  insufficient_space: 'U 盘空间不足，请清理文件或换一个容量更大的 U 盘。',
+  file_too_large: 'U 盘是 FAT32 格式，单个文件不能超过 4 GB；请改用 exFAT/NTFS 或拆分文件。',
+  usb_removed: 'U 盘已断开。请重新插入后点「重新导出」，会从上次中断处继续。',
+  usb_missing: '没有找到所选 U 盘，请重新插入后选择。',
+  usb_io: '无法写入 U 盘，请检查 U 盘是否只读或被其他程序占用。',
+  same_file: '源文件已经在 U 盘的这个位置，无需重复导出。',
 }
 
 /** Plain-language explanation for a transfer error code. */
@@ -532,6 +592,7 @@ export async function connectService() {
     serviceMessage.value = '本机服务已连接'
     await loadConfig()
     void refreshLogs()
+    if (destinationTarget.value === 'usb') void refreshUsbDrives()
   } catch (error) {
     serviceState.value = 'error'
     serviceMessage.value = error instanceof Error ? error.message : '本机服务启动失败'
@@ -544,6 +605,74 @@ export async function loadConfig() {
     applyConfig(config)
   } catch {
     // First run or unreadable config: keep defaults.
+  }
+}
+
+/** Switch between the SSH receiver and a removable drive. */
+export function setDestinationTarget(target: DestinationTarget) {
+  if (isLocked.value || destinationTarget.value === target) return
+  destinationTarget.value = target
+  lastError.value = null
+  usbError.value = null
+  batchMessage.value = null
+  try {
+    localStorage.setItem(DESTINATION_STORAGE_KEY, target)
+  } catch {
+    // The choice still applies to this session.
+  }
+  if (target === 'usb') void refreshUsbDrives()
+}
+
+/** Refresh the removable-drive list; silent polling keeps the UI stable. */
+export async function refreshUsbDrives(silent = false) {
+  if (serviceState.value !== 'ready') return
+  if (!silent) usbLoading.value = true
+  try {
+    const result = await listUsbDrives()
+    const drives = Array.isArray(result.drives) ? result.drives : []
+    usbDrives.value = drives
+    if (Number.isFinite(result.reserve_bytes)) {
+      usbReserveBytes.value = result.reserve_bytes
+    }
+    const present = drives.some(drive => drive.path === usbRoot.value)
+    if (usbRoot.value && !present) {
+      // Keep the selection while a task is running so a retry can explain why
+      // the drive is gone; otherwise clear it and ask for a new one.
+      if (!isLocked.value) {
+        usbRoot.value = ''
+        usbError.value = '所选 U 盘已断开，请重新插入 U 盘后刷新'
+      }
+    } else {
+      if (!usbRoot.value && drives.length === 1) {
+        usbRoot.value = drives[0].path
+      }
+      usbError.value = null
+    }
+  } catch (error) {
+    if (!silent) {
+      usbError.value =
+        error instanceof Error ? error.message : '无法读取 U 盘列表'
+    }
+  } finally {
+    if (!silent) usbLoading.value = false
+  }
+}
+
+/** Flush and eject a drive; only the user can trigger this. */
+export async function ejectSelectedUsb(target = usbRoot.value): Promise<string | null> {
+  const path = target
+  if (!path) return '请先选择 U 盘'
+  if (isLocked.value) return '正在导出，请等待完成后再弹出'
+  try {
+    await ejectUsbDrive(path)
+    if (usbRoot.value === path) usbRoot.value = ''
+    usbDrives.value = usbDrives.value.filter(drive => drive.path !== path)
+    usbError.value = null
+    // Do not re-enumerate immediately: Windows can still report the volume for
+    // a fraction of a second after eject, which would auto-select it again.
+    return null
+  } catch (error) {
+    return error instanceof Error ? error.message : '无法安全弹出 U 盘'
   }
 }
 
@@ -974,9 +1103,11 @@ export async function refreshTasks() {
   }
 }
 
-/** One polling tick: task list plus schedule run state. */
+/** One polling tick: task list, schedule run state, and inserted drives. */
 export async function syncLiveState() {
-  await Promise.all([refreshTasks(), refreshScheduleStatus()])
+  const jobs: Promise<unknown>[] = [refreshTasks(), refreshScheduleStatus()]
+  if (destinationTarget.value === 'usb') jobs.push(refreshUsbDrives(true))
+  await Promise.all(jobs)
 }
 
 /** Fire a schedule immediately through the normal task list. */
@@ -1062,7 +1193,18 @@ export function transferPayload(
     source.kind === 'folder'
       ? source.remoteName?.trim() || defaultRemoteFolderName(source.path)
       : undefined
+  if (destinationTarget.value === 'usb') {
+    return {
+      target: 'usb',
+      usb_root: usbRoot.value,
+      local_path: source.path,
+      remote_name: folderName ?? null,
+      overwrite: source.overwrite ?? false,
+      recursive: source.kind === 'folder',
+    }
+  }
   return {
+    target: 'sftp',
     host: form.host.trim(),
     port: Number(form.port) || 22,
     username: form.username.trim(),
@@ -1098,17 +1240,19 @@ export async function sendQueue() {
   }
 
   try {
-    const savedError = await persistConfig()
-    if (savedError) lastError.value = savedError
+    if (destinationTarget.value === 'sftp') {
+      const savedError = await persistConfig()
+      if (savedError) lastError.value = savedError
 
-    if (form.authMethod === 'password' && form.rememberPassword && form.password) {
-      await saveCredential(
-        form.host.trim(),
-        Number(form.port) || 22,
-        form.username.trim(),
-        form.password,
-      )
-      passwordSaved.value = true
+      if (form.authMethod === 'password' && form.rememberPassword && form.password) {
+        await saveCredential(
+          form.host.trim(),
+          Number(form.port) || 22,
+          form.username.trim(),
+          form.password,
+        )
+        passwordSaved.value = true
+      }
     }
 
     for (const item of pending) {
