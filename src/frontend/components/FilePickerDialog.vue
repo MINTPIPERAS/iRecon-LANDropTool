@@ -364,11 +364,11 @@ onUnmounted(() => {
       >
         <div class="modal-head picker-head">
           <div class="picker-title-group">
-            <FolderOpen :size="20" />
+            <FolderOpen :size="22" />
             <h3 id="picker-title">{{ dialogTitle }}</h3>
           </div>
           <button class="text-button" title="关闭" aria-label="关闭" @click="close">
-            <X :size="16" />
+            <X :size="18" />
           </button>
         </div>
 
@@ -380,7 +380,7 @@ onUnmounted(() => {
             aria-label="上一级"
             @click="parentPath && loadDirectory(parentPath)"
           >
-            <ArrowUp :size="16" />
+            <ArrowUp :size="18" />
           </button>
           <input
             ref="pathInputRef"
@@ -398,7 +398,7 @@ onUnmounted(() => {
             aria-label="刷新"
             @click="loadDirectory(currentPath)"
           >
-            <RefreshCw :size="15" :class="{ spinning: loading }" />
+            <RefreshCw :size="17" :class="{ spinning: loading }" />
           </button>
         </div>
 
@@ -417,10 +417,10 @@ onUnmounted(() => {
         <div class="picker-mode-row">
           <div class="auth-toggle picker-mode-toggle">
             <button :class="{ active: activeMode === 'file' }" @click="switchMode('file')">
-              <File :size="14" />文件
+              <File :size="16" />文件
             </button>
             <button :class="{ active: activeMode === 'folder' }" @click="switchMode('folder')">
-              <Folder :size="14" />文件夹
+              <Folder :size="16" />文件夹
             </button>
           </div>
           <span class="picker-mode-hint">
@@ -460,7 +460,7 @@ onUnmounted(() => {
 
         <div class="picker-list">
           <div v-if="loading" class="picker-empty">
-            <RefreshCw :size="16" class="spinning" /> 正在读取…
+            <RefreshCw :size="18" class="spinning" /> 正在读取…
           </div>
           <div v-else-if="error" class="picker-empty picker-error">{{ error }}</div>
           <div v-else-if="!visibleEntries.length" class="picker-empty">
@@ -487,8 +487,8 @@ onUnmounted(() => {
               />
             </span>
             <span class="picker-row-icon">
-              <Folder v-if="entry.is_dir" :size="17" />
-              <File v-else :size="17" />
+              <Folder v-if="entry.is_dir" :size="19" />
+              <File v-else :size="19" />
             </span>
             <span class="picker-row-name" :title="entry.name">
               {{ entry.name }}<small v-if="entry.is_symlink">链接</small>
@@ -502,7 +502,7 @@ onUnmounted(() => {
               :aria-label="'进入 ' + entry.name"
               @click.stop="loadDirectory(entry.path)"
             >
-              <ChevronRight :size="16" />
+              <ChevronRight :size="18" />
             </button>
           </div>
           <div v-if="truncated" class="picker-note">

@@ -29,7 +29,7 @@ python -m pip install -e ".[dev]"
 npm run package
 ```
 
-产物：`src-tauri\target\release\bundle\nsis\iRecon_0.5.0_x64-setup.exe`（约 19 MB）。
+产物：`src-tauri\target\release\bundle\nsis\iRecon_0.6.0_x64-setup.exe`（约 19 MB）。
 
 从旧版 LANDrop 升级时，建议先卸载旧版；旧数据、凭据、计划任务的清理方法见[升级与旧版清理](docs/升级与清理旧版.md)。
 
