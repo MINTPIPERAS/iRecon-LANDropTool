@@ -26,7 +26,17 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
-from irecon import browse, credentials, deletion, hostkeys, logs, scheduler, usb, workspace
+from irecon import (
+    browse,
+    credentials,
+    deletion,
+    edition,
+    hostkeys,
+    logs,
+    scheduler,
+    usb,
+    workspace,
+)
 from irecon.config import AppConfig, load_config, parse_schedule_time, save_config
 from irecon.transfer import (
     ExportResult,
@@ -299,8 +309,10 @@ class TransferManager:
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="irecon-transfer")
 
     def start(self, request: TransferRequest, *, source: str = "manual") -> TransferTask:
-        local_path = Path(request.local_path).expanduser().resolve()
         is_import = request.target == "usb_import"
+        if is_import and not edition.is_lab():
+            raise ValueError("当前版本不提供从 U 盘导入功能")
+        local_path = Path(request.local_path).expanduser().resolve()
         if request.recursive:
             if not local_path.is_dir():
                 raise ValueError("选择的本地文件夹不存在或不是目录")
@@ -405,6 +417,8 @@ class TransferManager:
             request = previous.request.model_copy(deep=True)
         if overwrite is not None:
             request = request.model_copy(update={"overwrite": overwrite})
+        if request.target == "usb_import" and not edition.is_lab():
+            raise ValueError("当前版本不提供从 U 盘导入功能")
         if request.target in ("usb", "usb_import"):
             is_import = request.target == "usb_import"
             drive = usb.ensure_removable_root(request.usb_root)
@@ -875,7 +889,7 @@ def create_app(
 
     @app.get("/health", dependencies=protected)
     async def health() -> dict[str, str]:
-        return {"status": "ready"}
+        return {"status": "ready", "edition": edition.current_edition()}
 
     @app.get("/api/config", dependencies=protected)
     async def read_config() -> dict[str, Any]:
@@ -1077,48 +1091,49 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ejected": True, "path": path}
 
-    @app.get("/api/local/scope", dependencies=protected)
-    async def local_scope() -> dict[str, Any]:
-        return await asyncio.to_thread(workspace.describe_workspace)
+    if edition.is_lab():
+        @app.get("/api/local/scope", dependencies=protected)
+        async def local_scope() -> dict[str, Any]:
+            return await asyncio.to_thread(workspace.describe_workspace)
 
-    @app.post("/api/local/delete", dependencies=protected)
-    async def delete_local(payload: DeleteRequest) -> dict[str, Any]:
-        targets = [
-            Path(item).expanduser().resolve() for item in payload.paths
-        ]
-        active = [
-            task
-            for task in transfer_manager.list_tasks(200)
-            if task.status not in TERMINAL_STATUSES
-        ]
-        if any(task.request.target == "usb_import" for task in active):
-            raise HTTPException(
-                status_code=400,
-                detail="有正在进行的导入任务，请等待任务结束后再删除",
-            )
-        for task in active:
-            if _task_uses_paths(task, targets):
+        @app.post("/api/local/delete", dependencies=protected)
+        async def delete_local(payload: DeleteRequest) -> dict[str, Any]:
+            targets = [
+                Path(item).expanduser().resolve() for item in payload.paths
+            ]
+            active = [
+                task
+                for task in transfer_manager.list_tasks(200)
+                if task.status not in TERMINAL_STATUSES
+            ]
+            if any(task.request.target == "usb_import" for task in active):
                 raise HTTPException(
                     status_code=400,
-                    detail="有正在进行的任务正在使用所选文件，请等待任务结束后再删除",
+                    detail="有正在进行的导入任务，请等待任务结束后再删除",
                 )
-        try:
-            result = await asyncio.to_thread(
-                deletion.delete_paths, payload.paths, permanent=payload.permanent
+            for task in active:
+                if _task_uses_paths(task, targets):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="有正在进行的任务正在使用所选文件，请等待任务结束后再删除",
+                    )
+            try:
+                result = await asyncio.to_thread(
+                    deletion.delete_paths, payload.paths, permanent=payload.permanent
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            logger.info(
+                "本机清理：%s（删除 %s 项，失败 %s 项）",
+                "永久删除" if payload.permanent else "回收站",
+                len(result.removed),
+                len(result.failed),
             )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        logger.info(
-            "本机清理：%s（删除 %s 项，失败 %s 项）",
-            "永久删除" if payload.permanent else "回收站",
-            len(result.removed),
-            len(result.failed),
-        )
-        return {
-            "mode": result.mode,
-            "removed": list(result.removed),
-            "failed": list(result.failed),
-        }
+            return {
+                "mode": result.mode,
+                "removed": list(result.removed),
+                "failed": list(result.failed),
+            }
 
     @app.post("/api/transfers", status_code=202, dependencies=protected)
     async def create_transfer(payload: TransferRequest) -> dict[str, Any]:

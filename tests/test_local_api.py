@@ -16,6 +16,12 @@ TOKEN = "b" * 48
 HEADERS = {"X-iRecon-Token": TOKEN}
 
 
+@pytest.fixture(autouse=True)
+def lab_edition(monkeypatch):
+    """These tests exercise the lab-only import and cleanup endpoints."""
+    monkeypatch.setenv("IRECON_EDITION", "lab")
+
+
 def make_client(manager: TransferManager | None = None) -> TestClient:
     return TestClient(create_app(TOKEN, manager), client=("127.0.0.1", 4567))
 
