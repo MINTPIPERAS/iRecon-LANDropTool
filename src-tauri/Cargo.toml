@@ -1,6 +1,6 @@
 [package]
 name = "irecon-desktop"
-version = "0.6.0"
+version = "0.6.1"
 description = "iRecon desktop shell"
 authors = ["iRecon"]
 edition = "2021"

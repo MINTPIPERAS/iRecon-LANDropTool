@@ -5,9 +5,11 @@ import {
   cancelTransfer,
   createTransfer,
   credentialStatus,
+  deleteLocalPaths,
   ejectUsbDrive,
   ensureService,
   getConfig,
+  getLocalScope,
   getLogs,
   getScheduleStatus,
   getTransfer,
@@ -25,6 +27,8 @@ import {
   trustHostKey,
   type DeviceConfig,
   type HostKeyInfo,
+  type LocalDeleteResult,
+  type LocalScope,
   type LogSummary,
   type SavedConfig,
   type ScheduleConfig,
@@ -37,14 +41,16 @@ import {
 
 export type ServiceState = 'connecting' | 'ready' | 'error'
 
-export type DestinationTarget = 'sftp' | 'usb'
+export type DestinationTarget = 'sftp' | 'usb' | 'usb_import'
 
 const DESTINATION_STORAGE_KEY = 'irecon-destination'
 
 function storedDestinationTarget(): DestinationTarget {
   try {
     if (typeof localStorage === 'undefined') return 'sftp'
-    return localStorage.getItem(DESTINATION_STORAGE_KEY) === 'usb' ? 'usb' : 'sftp'
+    const stored = localStorage.getItem(DESTINATION_STORAGE_KEY)
+    if (stored === 'usb' || stored === 'usb_import') return stored
+    return 'sftp'
   } catch {
     return 'sftp'
   }
@@ -136,6 +142,8 @@ export const usbRoot = ref('')
 export const usbLoading = ref(false)
 export const usbError = ref<string | null>(null)
 export const usbReserveBytes = ref(64 * 1024 * 1024)
+export const localScope = ref<LocalScope | null>(null)
+export const localScopeError = ref<string | null>(null)
 export const form = reactive<ConnectionForm>({ ...EMPTY_FORM })
 export const hotkey = ref<Hotkey>({ ...DEFAULT_HOTKEY, modifiers: [...DEFAULT_HOTKEY.modifiers] })
 export const tasks = ref<TransferSnapshot[]>([])
@@ -212,12 +220,33 @@ export const canSend = computed(() => {
   if (destinationTarget.value === 'usb') {
     return Boolean(usbRoot.value && !usbCapacityError.value)
   }
+  if (destinationTarget.value === 'usb_import') {
+    return Boolean(
+      usbRoot.value &&
+        localScope.value?.exists &&
+        localScope.value?.writable &&
+        !importCapacityError.value,
+    )
+  }
   return Boolean(form.host.trim() && form.username.trim() && form.remoteDir.trim())
 })
 
 export const selectedUsbDrive = computed(
   () => usbDrives.value.find(drive => drive.path === usbRoot.value) ?? null,
 )
+
+/** Local destination preflight for USB imports; the backend repeats it. */
+export const importCapacityError = computed(() => {
+  if (destinationTarget.value !== 'usb_import') return ''
+  if (!localScope.value?.exists) return ''
+  const needed = queue.value.reduce((sum, item) => sum + item.size, 0)
+  if (needed && localScope.value.free < needed + usbReserveBytes.value) {
+    return `导入目录空间不足：需要约 ${formatBytes(needed)}，当前可用 ${formatBytes(
+      localScope.value.free,
+    )}`
+  }
+  return ''
+})
 
 /** Client-side preflight; the backend repeats the same check at task start. */
 export const usbCapacityError = computed(() => {
@@ -248,13 +277,29 @@ export const invalidQueueRemoteName = computed(() => {
 export const sendBlockReason = computed(() => {
   if (serviceState.value === 'connecting') return '应用还在启动，请稍等几秒'
   if (serviceState.value === 'error') return '本机服务未启动，请重新打开应用'
-  if (isLocked.value) return '正在发送，请等待这一批完成'
+  if (isLocked.value) {
+    return destinationTarget.value === 'usb_import'
+      ? '正在导入，请等待这一批完成'
+      : '正在发送，请等待这一批完成'
+  }
   if (busy.value) return '正在处理，请稍候'
   if (!queue.value.length) return '请添加文件或文件夹；两者可以一起添加'
   if (invalidQueueRemoteName.value) return invalidQueueRemoteName.value
   if (destinationTarget.value === 'usb') {
     if (!usbRoot.value) return '请插入 U 盘并选择一个可移动盘'
     if (usbCapacityError.value) return usbCapacityError.value
+    return ''
+  }
+  if (destinationTarget.value === 'usb_import') {
+    if (!localScope.value) return '正在读取本机导入目录，请稍候'
+    if (!localScope.value.exists) {
+      return `导入目录不存在：${localScope.value.root}`
+    }
+    if (!localScope.value.writable) {
+      return '导入目录不可写，请检查目录权限'
+    }
+    if (importCapacityError.value) return importCapacityError.value
+    if (!usbRoot.value) return '请插入 U 盘并选择来源'
     return ''
   }
   if (!form.host.trim()) return '请先填写对方电脑的 IP 地址'
@@ -284,6 +329,11 @@ function localFolderName(path: string): string {
 /** Default remote folder name for a manual folder transfer. */
 export function defaultRemoteFolderName(path: string): string {
   return `${todayIso()}_${localFolderName(path)}`
+}
+
+/** USB imports keep the source folder name; no date prefix is added. */
+export function defaultImportFolderName(path: string): string {
+  return localFolderName(path)
 }
 
 /** Default schedule template; ``{date}`` is rendered on each run. */
@@ -331,7 +381,11 @@ export async function addFolder(path: string, remoteName?: string): Promise<stri
   const key = sourceKey(path)
   if (!key) return '无效的文件夹路径'
   if (queue.value.some(item => item.key === key)) return null
-  const name = remoteName?.trim() || defaultRemoteFolderName(path)
+  const fallbackName =
+    destinationTarget.value === 'usb_import'
+      ? defaultImportFolderName(path)
+      : defaultRemoteFolderName(path)
+  const name = remoteName?.trim() || fallbackName
   const nameError = validateRemoteName(name)
   if (nameError) return nameError
   try {
@@ -457,15 +511,18 @@ export function phaseLabel(task: TransferSnapshot): string {
   if (task.status === 'partial') return '部分完成'
   if (task.status === 'failed') return '失败'
   if (task.status === 'cancelled') return '已取消'
+  const importing = task.request?.target === 'usb_import'
   const usb = task.request?.target === 'usb'
-  if (task.status === 'queued') return usb ? '等待导出' : '等待发送'
+  if (task.status === 'queued') {
+    return importing ? '等待导入' : usb ? '等待导出' : '等待发送'
+  }
   switch (task.phase) {
     case 'connecting':
-      return usb ? '正在检查 U 盘' : '正在连接对方电脑'
+      return importing || usb ? '正在检查 U 盘' : '正在连接对方电脑'
     case 'checking':
-      return usb ? '正在检查 U 盘' : '检查断点'
+      return importing || usb ? '正在检查 U 盘' : '检查断点'
     case 'transferring':
-      return usb ? '正在导出' : '正在发送'
+      return importing ? '正在导入' : usb ? '正在导出' : '正在发送'
     case 'verifying':
       return '正在核对文件'
     case 'partial':
@@ -475,9 +532,14 @@ export function phaseLabel(task: TransferSnapshot): string {
   }
 }
 
-/** True when a task writes to a removable drive rather than SFTP. */
+/** True when a task reads from a removable drive (either direction). */
 export function isUsbTask(task: TransferSnapshot): boolean {
-  return task.request?.target === 'usb'
+  return task.request?.target === 'usb' || task.request?.target === 'usb_import'
+}
+
+/** True when a task copies from a removable drive into the workspace. */
+export function isImportTask(task: TransferSnapshot): boolean {
+  return task.request?.target === 'usb_import'
 }
 
 const ERROR_HINTS: Record<string, string> = {
@@ -492,11 +554,13 @@ const ERROR_HINTS: Record<string, string> = {
   local_changed: '文件在传输过程中被修改了，请重新选择文件。',
   publish_failed: '文件已传完，但保存到最终位置时失败，请重试。',
   internal_error: '应用内部出错了，请打开日志查看详细信息。',
-  insufficient_space: 'U 盘空间不足，请清理文件或换一个容量更大的 U 盘。',
+  insufficient_space: '目标位置空间不足，请清理文件或换一个容量更大的磁盘。',
   file_too_large: 'U 盘是 FAT32 格式，单个文件不能超过 4 GB；请改用 exFAT/NTFS 或拆分文件。',
   usb_removed: 'U 盘已断开。请重新插入后点「重新导出」，会从上次中断处继续。',
   usb_missing: '没有找到所选 U 盘，请重新插入后选择。',
   usb_io: '无法写入 U 盘，请检查 U 盘是否只读或被其他程序占用。',
+  local_io: '无法写入目标目录，请检查磁盘空间、目录权限或文件是否被占用。',
+  destination_missing: '目标目录不可用，请检查磁盘是否已连接。',
   same_file: '源文件已经在 U 盘的这个位置，无需重复导出。',
 }
 
@@ -592,7 +656,10 @@ export async function connectService() {
     serviceMessage.value = '本机服务已连接'
     await loadConfig()
     void refreshLogs()
-    if (destinationTarget.value === 'usb') void refreshUsbDrives()
+    if (destinationTarget.value === 'usb' || destinationTarget.value === 'usb_import') {
+      void refreshUsbDrives()
+    }
+    if (destinationTarget.value === 'usb_import') void refreshLocalScope()
   } catch (error) {
     serviceState.value = 'error'
     serviceMessage.value = error instanceof Error ? error.message : '本机服务启动失败'
@@ -608,7 +675,7 @@ export async function loadConfig() {
   }
 }
 
-/** Switch between the SSH receiver and a removable drive. */
+/** Switch between the SSH receiver, a removable-drive export, or a USB import. */
 export function setDestinationTarget(target: DestinationTarget) {
   if (isLocked.value || destinationTarget.value === target) return
   destinationTarget.value = target
@@ -620,7 +687,33 @@ export function setDestinationTarget(target: DestinationTarget) {
   } catch {
     // The choice still applies to this session.
   }
-  if (target === 'usb') void refreshUsbDrives()
+  if (target === 'usb' || target === 'usb_import') void refreshUsbDrives()
+  if (target === 'usb_import') void refreshLocalScope()
+}
+
+/** Read the fixed local import/cleanup directory and its free space. */
+export async function refreshLocalScope(): Promise<void> {
+  if (serviceState.value !== 'ready') return
+  try {
+    localScope.value = await getLocalScope()
+    localScopeError.value = null
+  } catch (error) {
+    localScopeError.value =
+      error instanceof Error ? error.message : '无法读取本机导入目录'
+  }
+}
+
+/** Delete selected local files; returns the backend result or an error string. */
+export async function deleteLocalFiles(
+  paths: string[],
+  permanent: boolean,
+): Promise<LocalDeleteResult | string> {
+  if (serviceState.value !== 'ready') return '本机服务未连接'
+  try {
+    return await deleteLocalPaths(paths, permanent)
+  } catch (error) {
+    return error instanceof Error ? error.message : '删除失败'
+  }
 }
 
 /** Refresh the removable-drive list; silent polling keeps the UI stable. */
@@ -662,7 +755,7 @@ export async function refreshUsbDrives(silent = false) {
 export async function ejectSelectedUsb(target = usbRoot.value): Promise<string | null> {
   const path = target
   if (!path) return '请先选择 U 盘'
-  if (isLocked.value) return '正在导出，请等待完成后再弹出'
+  if (isLocked.value) return '正在传输，请等待完成后再弹出'
   try {
     await ejectUsbDrive(path)
     if (usbRoot.value === path) usbRoot.value = ''
@@ -1191,8 +1284,21 @@ export function transferPayload(
 ): TransferRequest {
   const folderName =
     source.kind === 'folder'
-      ? source.remoteName?.trim() || defaultRemoteFolderName(source.path)
+      ? source.remoteName?.trim() ||
+        (destinationTarget.value === 'usb_import'
+          ? defaultImportFolderName(source.path)
+          : defaultRemoteFolderName(source.path))
       : undefined
+  if (destinationTarget.value === 'usb_import') {
+    return {
+      target: 'usb_import',
+      usb_root: usbRoot.value,
+      local_path: source.path,
+      remote_name: folderName ?? null,
+      overwrite: source.overwrite ?? false,
+      recursive: source.kind === 'folder',
+    }
+  }
   if (destinationTarget.value === 'usb') {
     return {
       target: 'usb',
@@ -1289,6 +1395,7 @@ export async function sendQueue() {
   } finally {
     batch.value.running = false
     busy.value = false
+    if (destinationTarget.value === 'usb_import') void refreshLocalScope()
     const parts = [`成功 ${batch.value.ok}`]
     if (batch.value.partial) parts.push(`部分完成 ${batch.value.partial}`)
     if (batch.value.failed) parts.push(`失败 ${batch.value.failed}`)

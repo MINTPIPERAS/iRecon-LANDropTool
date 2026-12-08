@@ -1,7 +1,7 @@
 import type { FsEntry } from './services/api'
 import { defaultRemoteFolderName } from './store/transfer'
 
-export type PickerMode = 'file' | 'folder'
+export type PickerMode = 'file' | 'folder' | 'any'
 export type RecentFilter = 'all' | '8h' | '24h'
 export type TimeField = 'modified' | 'created'
 export type SortOrder = 'asc' | 'desc'
@@ -28,8 +28,9 @@ export function filterEntries(
   return entries.filter(entry => {
     if (entry.hidden && !showHidden) return false
     if (mode === 'folder' && !entry.is_dir) return false
-    // Folders stay visible in file mode so the user can still navigate.
-    if (mode === 'file' && entry.is_dir) return true
+    // Folders stay visible in file/any mode so the user can still navigate;
+    // folder mode applies the time filter to folders as well.
+    if (mode !== 'folder' && entry.is_dir) return true
     if (hours <= 0) return true
     const stamp = entry[timeField]
     return typeof stamp === 'number' && stamp > 0 && nowSeconds - stamp <= hours * 3600
@@ -55,6 +56,7 @@ export function sortEntries(
 export function uniqueRemoteNames(
   paths: string[],
   existingNames: Iterable<string> = [],
+  nameFor: (path: string) => string = defaultRemoteFolderName,
 ): Map<string, string> {
   const used = new Set(
     [...existingNames]
@@ -63,7 +65,7 @@ export function uniqueRemoteNames(
   )
   const names = new Map<string, string>()
   for (const path of paths) {
-    let base = defaultRemoteFolderName(path)
+    let base = nameFor(path)
     if (base.length > 240) base = base.slice(0, 240)
     let candidate = base
     let suffix = 2

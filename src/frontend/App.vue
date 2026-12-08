@@ -159,7 +159,7 @@ onUnmounted(() => {
         <button v-if="!devices.length" class="connection-empty" @click="addReceiver">添加接收电脑</button>
       </div>
 
-      <div class="side-version">v0.6.0</div>
+      <div class="side-version">v0.6.1 · 实验室特供版</div>
     </aside>
 
     <main class="main-area">
