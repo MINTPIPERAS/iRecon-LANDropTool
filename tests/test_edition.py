@@ -11,7 +11,9 @@ HEADERS = {"X-iRecon-Token": TOKEN}
 
 @pytest.fixture(autouse=True)
 def standard_edition(monkeypatch):
-    monkeypatch.delenv("IRECON_EDITION", raising=False)
+    # Tests must not depend on the branch default (standard on main, lab on
+    # 实验室特供ver); pin the edition for every test.
+    monkeypatch.setenv("IRECON_EDITION", "standard")
 
 
 def make_client() -> TestClient:
