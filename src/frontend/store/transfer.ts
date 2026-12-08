@@ -38,6 +38,7 @@ import {
   type TransferSnapshot,
   type UsbDrive,
 } from '../services/api'
+import { IS_LAB } from '../edition'
 
 export type ServiceState = 'connecting' | 'ready' | 'error'
 
@@ -49,7 +50,8 @@ function storedDestinationTarget(): DestinationTarget {
   try {
     if (typeof localStorage === 'undefined') return 'sftp'
     const stored = localStorage.getItem(DESTINATION_STORAGE_KEY)
-    if (stored === 'usb' || stored === 'usb_import') return stored
+    if (stored === 'usb') return stored
+    if (stored === 'usb_import' && IS_LAB) return stored
     return 'sftp'
   } catch {
     return 'sftp'
@@ -656,10 +658,10 @@ export async function connectService() {
     serviceMessage.value = '本机服务已连接'
     await loadConfig()
     void refreshLogs()
-    if (destinationTarget.value === 'usb' || destinationTarget.value === 'usb_import') {
+    if (destinationTarget.value === 'usb' || (IS_LAB && destinationTarget.value === 'usb_import')) {
       void refreshUsbDrives()
     }
-    if (destinationTarget.value === 'usb_import') void refreshLocalScope()
+    if (IS_LAB && destinationTarget.value === 'usb_import') void refreshLocalScope()
   } catch (error) {
     serviceState.value = 'error'
     serviceMessage.value = error instanceof Error ? error.message : '本机服务启动失败'
@@ -677,6 +679,7 @@ export async function loadConfig() {
 
 /** Switch between the SSH receiver, a removable-drive export, or a USB import. */
 export function setDestinationTarget(target: DestinationTarget) {
+  if (target === 'usb_import' && !IS_LAB) return
   if (isLocked.value || destinationTarget.value === target) return
   destinationTarget.value = target
   lastError.value = null

@@ -67,6 +67,7 @@ import {
   validateRemoteName,
   type DestinationTarget,
 } from '../store/transfer'
+import { IS_LAB } from '../edition'
 import type { TransferSnapshot } from '../services/api'
 
 const emit = defineEmits<{ (event: 'open-receiver'): void }>()
@@ -323,7 +324,7 @@ function chooseDestination(target: DestinationTarget) {
   usbHint.value = null
   usbHintError.value = false
   setDestinationTarget(target)
-  if (target === 'usb_import') void refreshLocalScope()
+  if (IS_LAB && target === 'usb_import') void refreshLocalScope()
 }
 
 function openCleanup() {
@@ -366,7 +367,7 @@ async function ejectUsbAt(path?: string) {
         <button :class="{ active: isUsbMode }" :disabled="isLocked" @click="chooseDestination('usb')">
           <Usb :size="15" />导出到 U 盘
         </button>
-        <button :class="{ active: isImportMode }" :disabled="isLocked" @click="chooseDestination('usb_import')">
+        <button v-if="IS_LAB" :class="{ active: isImportMode }" :disabled="isLocked" @click="chooseDestination('usb_import')">
           <Download :size="15" />从 U 盘导入
         </button>
       </div>
@@ -492,7 +493,7 @@ async function ejectUsbAt(path?: string) {
       </div>
     </section>
 
-    <section v-if="isImportMode" class="send-panel cleanup-panel">
+    <section v-if="IS_LAB && isImportMode" class="send-panel cleanup-panel">
       <div class="panel-heading">
         <div class="panel-title-group">
           <span class="panel-icon"><Trash2 :size="16" /></span>

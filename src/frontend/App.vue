@@ -32,6 +32,8 @@ import {
   tasks,
 } from './store/transfer'
 import { applyTheme, currentTheme } from './theme'
+import { IS_LAB } from './edition'
+import packageInfo from '../../package.json'
 
 type View = 'transfer' | 'schedule' | 'logs' | 'settings' | 'help' | 'receiver'
 
@@ -159,7 +161,7 @@ onUnmounted(() => {
         <button v-if="!devices.length" class="connection-empty" @click="addReceiver">添加接收电脑</button>
       </div>
 
-      <div class="side-version">v0.6.1 · 实验室特供版</div>
+      <div class="side-version">v{{ packageInfo.version }}{{ IS_LAB ? ' · 实验室特供版' : '' }}</div>
     </aside>
 
     <main class="main-area">

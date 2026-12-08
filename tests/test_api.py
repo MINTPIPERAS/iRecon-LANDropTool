@@ -65,7 +65,9 @@ def test_health_requires_session_token() -> None:
         assert client.get("/health", headers={"X-iRecon-Token": "wrong"}).status_code == 401
         response = client.get("/health", headers=HEADERS)
         assert response.status_code == 200
-        assert response.json() == {"status": "ready"}
+        body = response.json()
+        assert body["status"] == "ready"
+        assert body["edition"] in {"standard", "lab"}
 
 
 def test_non_loopback_requests_are_rejected() -> None:
