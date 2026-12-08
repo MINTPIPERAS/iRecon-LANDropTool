@@ -1204,3 +1204,11 @@
 :root[data-theme='dark'] .progress-track {
   background: #22314A;
 }
+
+:root[data-theme='dark'] .primary-button.danger {
+  background: #B4432F;
+}
+
+:root[data-theme='dark'] .primary-button.danger:hover {
+  background: #9A3827;
+}

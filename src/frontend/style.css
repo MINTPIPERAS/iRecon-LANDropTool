@@ -675,3 +675,14 @@ button:focus-visible{outline-color:var(--primary)}
   .page-stack{min-height:auto;border-radius:0}
   .topbar{padding:0 16px}
 }
+
+/* --- v0.8: local file cleanup dialog --- */
+.primary-button.danger{background:#B42318}
+.primary-button.danger:hover{background:#961B12}
+.delete-list{margin:10px 0 12px;max-height:180px;overflow:auto;display:grid;gap:5px;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface-soft);color:var(--ink);font:11px 'Cascadia Code',Consolas,monospace;word-break:break-all}
+.delete-option{display:flex;align-items:flex-start;gap:8px;margin:8px 0;font-size:12px;color:var(--ink)}
+.delete-option input{margin-top:3px;flex:none}
+.delete-confirm-check{margin-top:6px}
+.delete-result{margin-top:10px;color:var(--ink)}
+.delete-failures{margin-top:8px;display:grid;gap:4px;max-height:140px;overflow:auto;font-size:11px;line-height:1.5;color:var(--danger);word-break:break-all}
+.delete-note{display:flex;align-items:center;gap:6px;margin:14px 0 0;font-size:11px;color:var(--danger)}

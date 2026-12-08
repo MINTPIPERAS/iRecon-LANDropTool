@@ -137,4 +137,29 @@ describe('uniqueRemoteNames', () => {
 
     expect(name).toMatch(/^\d{4}-\d{2}-\d{2}_项目$/)
   })
+
+  it('accepts a custom naming function for USB imports', () => {
+    const names = uniqueRemoteNames(
+      ['F:/case-01', 'F:/case-02'],
+      [],
+      path => path.split('/').pop() ?? 'folder',
+    )
+
+    expect(names.get('F:/case-01')).toBe('case-01')
+    expect(names.get('F:/case-02')).toBe('case-02')
+  })
+})
+
+describe('picker any mode', () => {
+  it('keeps both files and folders selectable', () => {
+    const entries = [
+      entry('fresh.txt', { ageHours: 1 }),
+      entry('old.txt', { ageHours: 30 }),
+      entry('folder', { is_dir: true, ageHours: 100 }),
+    ]
+
+    const visible = filterEntries(entries, 'any', 8, 'modified', true, NOW)
+
+    expect(visible.map(item => item.name)).toEqual(['fresh.txt', 'folder'])
+  })
 })

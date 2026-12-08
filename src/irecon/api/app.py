@@ -26,7 +26,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
-from irecon import browse, credentials, hostkeys, logs, scheduler, usb
+from irecon import browse, credentials, deletion, hostkeys, logs, scheduler, usb, workspace
 from irecon.config import AppConfig, load_config, parse_schedule_time, save_config
 from irecon.transfer import (
     ExportResult,
@@ -36,11 +36,14 @@ from irecon.transfer import (
     TreeResult,
     export_file,
     export_tree,
+    import_file,
+    import_tree,
     scan_directory,
     upload_file,
     upload_tree,
 )
-from irecon.transfer.naming import resolve_remote_name
+from irecon.transfer.intake import ensure_source_in_drive, ensure_workspace_ready
+from irecon.transfer.naming import resolve_remote_name, validate_remote_name
 
 # Fixed name: ``python -m irecon.api.app`` would otherwise report __main__ and
 # inherit the root WARNING level, silently dropping every INFO record in dev.
@@ -80,9 +83,9 @@ class ServiceConfig:
 class TransferRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    # ``sftp`` keeps the original one-way upload behaviour; ``usb`` copies to
-    # a removable drive and ignores every SSH field.
-    target: Literal["sftp", "usb"] = "sftp"
+    # ``sftp`` uploads over SSH; ``usb`` exports to a removable drive;
+    # ``usb_import`` copies from a removable drive into the fixed workspace.
+    target: Literal["sftp", "usb", "usb_import"] = "sftp"
     usb_root: str | None = Field(default=None, max_length=32767)
     host: str = Field(default="", max_length=255)
     port: int = Field(default=22, ge=1, le=65535)
@@ -135,6 +138,12 @@ class TransferRequest(BaseModel):
             if not (self.usb_root or "").strip():
                 raise ValueError("导出到 U 盘需要选择 U 盘")
             return self
+        if self.target == "usb_import":
+            if not (self.usb_root or "").strip():
+                raise ValueError("从 U 盘导入需要选择 U 盘")
+            if not self.local_path.strip():
+                raise ValueError("从 U 盘导入需要选择来源文件或文件夹")
+            return self
         missing = [
             label
             for label, value in (
@@ -173,6 +182,28 @@ class EjectRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     path: str = Field(min_length=1, max_length=32767)
+
+
+class DeleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    paths: list[str] = Field(min_length=1, max_length=1000)
+    permanent: bool = False
+
+    @field_validator("paths")
+    @classmethod
+    def validate_paths(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in value:
+            text = item.strip()
+            if not text:
+                raise ValueError("删除路径不能为空")
+            if len(text) > 32767:
+                raise ValueError("删除路径过长")
+            if any(ord(character) < 32 for character in text):
+                raise ValueError("删除路径中不能包含控制字符")
+            cleaned.append(text)
+        return cleaned
 
 
 class TrustRequest(HostKeyRequest):
@@ -269,6 +300,7 @@ class TransferManager:
 
     def start(self, request: TransferRequest, *, source: str = "manual") -> TransferTask:
         local_path = Path(request.local_path).expanduser().resolve()
+        is_import = request.target == "usb_import"
         if request.recursive:
             if not local_path.is_dir():
                 raise ValueError("选择的本地文件夹不存在或不是目录")
@@ -276,21 +308,24 @@ class TransferManager:
             raise ValueError("选择的本地文件不存在或不是普通文件")
         resolved_name: str | None = None
         if request.recursive:
-            # Resolve once at task creation so a retry after midnight reuses the
-            # same remote folder and can still resume its .part files.
-            resolved_name = resolve_remote_name(request.remote_name, local_path)
-        drive = (
-            usb.ensure_removable_root(request.usb_root)
-            if request.target == "usb"
-            else None
-        )
+            if is_import:
+                # Imports keep the source folder's own name; no date prefix.
+                resolved_name = validate_remote_name(request.remote_name or local_path.name)
+            else:
+                # Resolve once at task creation so a retry after midnight reuses
+                # the same remote folder and can still resume its .part files.
+                resolved_name = resolve_remote_name(request.remote_name, local_path)
         total = _source_total(request)
-        if request.target == "usb":
+        if request.target in ("usb", "usb_import"):
+            drive = usb.ensure_removable_root(request.usb_root)
+            if is_import:
+                ensure_source_in_drive(local_path, drive["path"])
+                ensure_workspace_ready(drive["path"])
             stored = request.model_copy(
                 update={
                     "password": None,
                     "remote_name": resolved_name,
-                    "usb_root": drive["path"] if drive else None,
+                    "usb_root": drive["path"],
                 }
             )
             task = TransferTask(
@@ -301,10 +336,15 @@ class TransferManager:
             )
             with self._lock:
                 self._tasks[task.task_id] = task
-            task.publish(status="queued", phase="queued", message="等待导出")
+            task.publish(
+                status="queued",
+                phase="queued",
+                message="等待导入" if is_import else "等待导出",
+            )
             self._executor.submit(self._run, task)
             logger.info(
-                "导出任务入队 %s：%s → %s（U 盘）%s",
+                "%s任务入队 %s：%s → %s（U 盘）%s",
+                "导入" if is_import else "导出",
                 task.task_id,
                 local_path,
                 stored.usb_root,
@@ -365,8 +405,12 @@ class TransferManager:
             request = previous.request.model_copy(deep=True)
         if overwrite is not None:
             request = request.model_copy(update={"overwrite": overwrite})
-        if request.target == "usb":
+        if request.target in ("usb", "usb_import"):
+            is_import = request.target == "usb_import"
             drive = usb.ensure_removable_root(request.usb_root)
+            if is_import:
+                ensure_source_in_drive(request.local_path, drive["path"])
+                ensure_workspace_ready(drive["path"])
             request = request.model_copy(update={"usb_root": drive["path"]})
             task = TransferTask(
                 task_id=uuid.uuid4().hex,
@@ -376,7 +420,11 @@ class TransferManager:
             )
             with self._lock:
                 self._tasks[task.task_id] = task
-            task.publish(status="queued", phase="queued", message="等待重新导出")
+            task.publish(
+                status="queued",
+                phase="queued",
+                message="等待重新导入" if is_import else "等待重新导出",
+            )
             self._executor.submit(self._run, task)
             return task
         if request.auth_method == "password" and password is None:
@@ -426,9 +474,10 @@ class TransferManager:
     def _run(self, task: TransferTask) -> None:
         request = task.request
         started = time.monotonic()
-        is_usb = request.target == "usb"
-        activity = "正在导出" if is_usb else "正在传输"
-        failure_message = "导出失败" if is_usb else "传输失败"
+        is_import = request.target == "usb_import"
+        is_usb = request.target in ("usb", "usb_import")
+        activity = "正在导入" if is_import else ("正在导出" if is_usb else "正在传输")
+        failure_message = "导入失败" if is_import else ("导出失败" if is_usb else "传输失败")
         task.publish(
             status="running",
             phase="checking" if is_usb else "connecting",
@@ -461,6 +510,52 @@ class TransferManager:
                 except ValueError as exc:
                     raise TransferError(str(exc), code="usb_missing") from exc
                 usb_root = str(drive["path"])
+                if is_import:
+                    ensure_source_in_drive(request.local_path, usb_root)
+                    ensure_workspace_ready(usb_root)
+                    if request.recursive:
+                        tree_result = import_tree(
+                            source_path=request.local_path,
+                            source_root=usb_root,
+                            remote_name=request.remote_name,
+                            progress=report_progress,
+                            file_progress=report_file,
+                            cancel=task.cancel_event,
+                            overwrite=request.overwrite,
+                        )
+                        failed = tree_result.failed_count
+                        task.publish(
+                            status="partial" if failed else "succeeded",
+                            phase="partial" if failed else "completed",
+                            sent=tree_result.size, total=tree_result.size, speed=0.0,
+                            message=(
+                                f"导入完成，{failed} 个文件失败"
+                                if failed
+                                else "导入完成"
+                            ),
+                            current_file=None,
+                            files_done=tree_result.ok_count,
+                            files_total=len(tree_result.files),
+                            result=_serialize_tree_result(tree_result),
+                        )
+                    else:
+                        result = import_file(
+                            source_path=request.local_path,
+                            source_root=usb_root,
+                            progress=report_progress,
+                            cancel=task.cancel_event,
+                            overwrite=request.overwrite,
+                        )
+                        task.publish(
+                            status="succeeded",
+                            phase="completed",
+                            sent=result.size,
+                            total=result.size,
+                            speed=0.0,
+                            message="导入完成",
+                            result=_serialize_export_result(result),
+                        )
+                    return
                 filesystem = str(drive.get("filesystem") or "")
                 if request.recursive:
                     tree_result = export_tree(
@@ -543,7 +638,11 @@ class TransferManager:
         except (TransferError, ValueError) as exc:
             task.publish(status="failed", phase="failed", message=failure_message, error=str(exc),
                          error_code=getattr(
-                             exc, "code", "usb_missing" if is_usb else "transfer_failed"
+                             exc,
+                             "code",
+                             "local_io"
+                             if is_import
+                             else ("usb_missing" if is_usb else "transfer_failed"),
                          ), speed=0.0)
         except Exception as exc:
             logger.exception("Transfer task failed")
@@ -665,6 +764,22 @@ def _validate_schedules(config: AppConfig) -> None:
         if device.auth_method == "password":
             if not credentials.has_password(device.host, device.port, device.username):
                 raise ValueError(f"定时任务「{label}」需要先为该设备保存密码")
+
+
+def _task_uses_paths(task: TransferTask, targets: list[Path]) -> bool:
+    """Whether an active task's source overlaps any deletion target."""
+    try:
+        source = Path(task.request.local_path).expanduser().resolve()
+    except OSError:
+        return False
+    for target in targets:
+        if (
+            source == target
+            or source.is_relative_to(target)
+            or target.is_relative_to(source)
+        ):
+            return True
+    return False
 
 
 def _source_total(request: TransferRequest) -> int:
@@ -961,6 +1076,49 @@ def create_app(
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ejected": True, "path": path}
+
+    @app.get("/api/local/scope", dependencies=protected)
+    async def local_scope() -> dict[str, Any]:
+        return await asyncio.to_thread(workspace.describe_workspace)
+
+    @app.post("/api/local/delete", dependencies=protected)
+    async def delete_local(payload: DeleteRequest) -> dict[str, Any]:
+        targets = [
+            Path(item).expanduser().resolve() for item in payload.paths
+        ]
+        active = [
+            task
+            for task in transfer_manager.list_tasks(200)
+            if task.status not in TERMINAL_STATUSES
+        ]
+        if any(task.request.target == "usb_import" for task in active):
+            raise HTTPException(
+                status_code=400,
+                detail="有正在进行的导入任务，请等待任务结束后再删除",
+            )
+        for task in active:
+            if _task_uses_paths(task, targets):
+                raise HTTPException(
+                    status_code=400,
+                    detail="有正在进行的任务正在使用所选文件，请等待任务结束后再删除",
+                )
+        try:
+            result = await asyncio.to_thread(
+                deletion.delete_paths, payload.paths, permanent=payload.permanent
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        logger.info(
+            "本机清理：%s（删除 %s 项，失败 %s 项）",
+            "永久删除" if payload.permanent else "回收站",
+            len(result.removed),
+            len(result.failed),
+        )
+        return {
+            "mode": result.mode,
+            "removed": list(result.removed),
+            "failed": list(result.failed),
+        }
 
     @app.post("/api/transfers", status_code=202, dependencies=protected)
     async def create_transfer(payload: TransferRequest) -> dict[str, Any]:

@@ -1201,4 +1201,90 @@ describe('transfer store', () => {
     expect(store.errorHint('insufficient_space')).toContain('空间不足')
     expect(store.errorHint('usb_removed')).toContain('U 盘已断开')
   })
+
+  it('builds a USB import payload without SSH fields', async () => {
+    const store = await import('../../src/frontend/store/transfer')
+    store.destinationTarget.value = 'usb_import'
+    store.usbRoot.value = 'F:\\'
+
+    const filePayload = store.transferPayload({
+      path: 'F:/case/a.bin',
+      kind: 'file',
+      size: 10,
+      fileCount: 1,
+    })
+    expect(filePayload).toEqual({
+      target: 'usb_import',
+      usb_root: 'F:\\',
+      local_path: 'F:/case/a.bin',
+      remote_name: null,
+      overwrite: false,
+      recursive: false,
+    })
+    expect(filePayload.host).toBeUndefined()
+    expect(filePayload.username).toBeUndefined()
+    expect(filePayload.password).toBeUndefined()
+
+    const folderPayload = store.transferPayload({
+      path: 'F:/case-01',
+      kind: 'folder',
+      size: 10,
+      fileCount: 1,
+    })
+    expect(folderPayload).toMatchObject({
+      target: 'usb_import',
+      usb_root: 'F:\\',
+      local_path: 'F:/case-01',
+      remote_name: 'case-01',
+      recursive: true,
+    })
+  })
+
+  it('requires the fixed local scope before importing', async () => {
+    const store = await import('../../src/frontend/store/transfer')
+    store.serviceState.value = 'ready'
+    store.destinationTarget.value = 'usb_import'
+    store.usbRoot.value = 'F:\\'
+    store.queue.value = [
+      { key: 'f:/a.bin', path: 'F:/a.bin', kind: 'file', size: 10, fileCount: 1 },
+    ]
+    store.localScope.value = null
+
+    expect(store.canSend.value).toBe(false)
+    expect(store.sendBlockReason.value).toContain('正在读取')
+
+    store.localScope.value = {
+      root: 'D:\\NMS\\NeuBin\\appdata\\sequence\\pulseq',
+      exists: false,
+      writable: false,
+      total: 0,
+      free: 0,
+    }
+    expect(store.sendBlockReason.value).toContain('导入目录不存在')
+
+    store.localScope.value = {
+      root: 'D:\\NMS\\NeuBin\\appdata\\sequence\\pulseq',
+      exists: true,
+      writable: true,
+      total: 1024 ** 3,
+      free: 1024 ** 3,
+    }
+    expect(store.sendBlockReason.value).toBe('')
+    expect(store.canSend.value).toBe(true)
+
+    store.queue.value[0].size = 2 * 1024 ** 3
+    expect(store.sendBlockReason.value).toContain('空间不足')
+    expect(store.canSend.value).toBe(false)
+  })
+
+  it('labels import tasks separately from exports', async () => {
+    const store = await import('../../src/frontend/store/transfer')
+    const task = snapshot('import-task', 'running', { target: 'usb_import' })
+
+    expect(store.phaseLabel(task)).toBe('正在导入')
+    expect(store.isImportTask(task)).toBe(true)
+    expect(store.isUsbTask(task)).toBe(true)
+    expect(store.phaseLabel({ ...task, status: 'queued' })).toBe('等待导入')
+    expect(store.errorHint('local_io')).toContain('目标目录')
+  })
 })

@@ -38,7 +38,7 @@ export type TransferResult = {
 }
 
 export type TransferRequest = {
-  target?: 'sftp' | 'usb'
+  target?: 'sftp' | 'usb' | 'usb_import'
   usb_root?: string | null
   host?: string
   port?: number
@@ -121,6 +121,20 @@ export type UsbDrive = {
 export type UsbDriveList = {
   drives: UsbDrive[]
   reserve_bytes: number
+}
+
+export type LocalScope = {
+  root: string
+  exists: boolean
+  writable: boolean
+  total: number
+  free: number
+}
+
+export type LocalDeleteResult = {
+  mode: 'recycle' | 'permanent'
+  removed: string[]
+  failed: { path: string; error: string }[]
 }
 
 export type HostKeyInfo = {
@@ -336,6 +350,17 @@ export function ejectUsbDrive(path: string) {
   return request<{ ejected: boolean; path: string }>('/api/usb/eject', {
     method: 'POST',
     body: JSON.stringify({ path }),
+  })
+}
+
+export function getLocalScope() {
+  return request<LocalScope>('/api/local/scope')
+}
+
+export function deleteLocalPaths(paths: string[], permanent: boolean) {
+  return request<LocalDeleteResult>('/api/local/delete', {
+    method: 'POST',
+    body: JSON.stringify({ paths, permanent }),
   })
 }
 
