@@ -1,6 +1,6 @@
 # iRecon
 
-> 当前版本：**v0.6.1**。标准版包含局域网发送/接收、定时传输和 U 盘导出；**实验室特供版**另外提供「从 U 盘导入」与「本机数据清理」，两者只作用于 `D:\NMS\NeuBin\appdata\sequence\pulseq`。
+> 当前分支：**v0.6.1 实验室特供版**，默认启用「从 U 盘导入」与「本机数据清理」，两者只作用于 `D:\NMS\NeuBin\appdata\sequence\pulseq`。标准版从 `main` 构建，这两个入口不会出现。
 
 Windows 局域网文件传输工具，采用 **Vue 3 + Tauri 2 桌面壳 + Python 本地传输服务**。桌面应用启动时会自动拉起 Python sidecar，通过带会话令牌的 loopback API 驱动 Paramiko 完成 SSH/SFTP 单文件传输，支持断点续传；新文件边传边算 SHA-256 并校验远端长度，续传文件做双端完整校验。也可以把同一批文件直接导出到 U 盘，不需要网络或对方电脑。
 

@@ -6,7 +6,7 @@
  */
 export type Edition = 'standard' | 'lab'
 
-const DEFAULT_EDITION: Edition = 'standard'
+const DEFAULT_EDITION: Edition = 'lab'
 
 function configuredEdition(): Edition {
   const value = import.meta.env.VITE_IRECON_EDITION
