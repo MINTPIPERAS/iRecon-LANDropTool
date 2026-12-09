@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import sys
+
 import pytest
 from fastapi.testclient import TestClient
 
+from irecon import edition
 from irecon.api.app import TransferManager, create_app
 
 TOKEN = "e" * 48
@@ -56,3 +59,28 @@ def test_lab_edition_exposes_lab_routes(monkeypatch) -> None:
     scope = client.get("/api/local/scope", headers=HEADERS)
     assert scope.status_code == 200
     assert "root" in scope.json()
+
+
+def _freeze(monkeypatch, tmp_path, marker: str | None) -> None:
+    executable = tmp_path / "irecon-service.exe"
+    executable.write_bytes(b"")
+    if marker is not None:
+        (tmp_path / "edition.txt").write_text(marker, encoding="utf-8")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(executable))
+
+
+def test_frozen_marker_overrides_environment(monkeypatch, tmp_path) -> None:
+    _freeze(monkeypatch, tmp_path, "lab\n")
+    monkeypatch.setenv("IRECON_EDITION", "standard")
+
+    assert edition.current_edition() == "lab"
+    assert edition.is_lab() is True
+
+
+def test_frozen_marker_missing_fails_closed(monkeypatch, tmp_path) -> None:
+    _freeze(monkeypatch, tmp_path, None)
+    monkeypatch.setenv("IRECON_EDITION", "lab")
+
+    assert edition.current_edition() == "standard"
+    assert edition.is_lab() is False

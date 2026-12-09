@@ -1,6 +1,6 @@
 # iRecon
 
-> 当前分支：**v0.6.1 实验室特供版**，默认启用「从 U 盘导入」与「本机数据清理」，两者只作用于 `D:\NMS\NeuBin\appdata\sequence\pulseq`。标准版从 `main` 构建，这两个入口不会出现。
+> 当前版本：**v0.6.1**。一次打包同时产出标准版和实验室特供版：标准版不显示「从 U 盘导入 / 本机数据清理」，实验室版默认启用，两者只作用于 `D:\NMS\NeuBin\appdata\sequence\pulseq`。
 
 Windows 局域网文件传输工具，采用 **Vue 3 + Tauri 2 桌面壳 + Python 本地传输服务**。桌面应用启动时会自动拉起 Python sidecar，通过带会话令牌的 loopback API 驱动 Paramiko 完成 SSH/SFTP 单文件传输，支持断点续传；新文件边传边算 SHA-256 并校验远端长度，续传文件做双端完整校验。也可以把同一批文件直接导出到 U 盘，不需要网络或对方电脑。
 
@@ -24,7 +24,7 @@ Windows 局域网文件传输工具，采用 **Vue 3 + Tauri 2 桌面壳 + Pytho
 
 ## 安装包
 
-打包产物是一个 NSIS 安装包，装完的机器不需要 Node 或 Python：
+打包产物是两个 NSIS 安装包，装完的机器不需要 Node 或 Python：
 
 ```powershell
 npm install
@@ -32,11 +32,25 @@ python -m pip install -e ".[dev]"
 npm run package
 ```
 
-产物：`src-tauri\target\release\bundle\nsis\iRecon_0.6.1_x64-setup.exe`（标准版，约 19 MB）。实验室特供版在 `实验室特供ver` 分支执行同一命令构建，产物同名，安装后覆盖标准版。
+默认依次构建两个版次，输出到 `release\`：
+
+```text
+release\iRecon_0.6.1_standard_x64-setup.exe
+release\iRecon_0.6.1_lab_x64-setup.exe
+```
+
+只想构建其中一个版次时：
+
+```powershell
+python scripts\build_installer.py --edition standard
+python scripts\build_installer.py --edition lab
+```
+
+两个安装包共用 `productName`、版本号和 identifier，安装时会互相覆盖，不能同机共存。标准版隐藏 U 盘导入和本机清理入口；实验室版默认显示，`/health` 返回的 `edition` 字段可以用来确认当前安装的是哪一版。
 
 从旧版 LANDrop 升级时，建议先卸载旧版；旧数据、凭据、计划任务的清理方法见[升级与旧版清理](docs/升级与清理旧版.md)。
 
-打包分两步：PyInstaller 把 Python 服务打成 onedir 目录，再让 Tauri 收进安装包。首次打包 Tauri 需要从 GitHub 下载 NSIS，网络受限时见[技术实现](docs/技术实现.md)第 12.4 节。
+打包分两步：PyInstaller 把 Python 服务打成 onedir 目录，再由 Tauri 收进安装包；两个版次共用同一个 sidecar，只切换 `edition.txt` 标记和前端构建。首次打包 Tauri 需要从 GitHub 下载 NSIS，网络受限时见[技术实现](docs/技术实现.md)第 12.4 节。
 
 ## 前置环境
 

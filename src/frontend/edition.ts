@@ -1,12 +1,12 @@
 /**
  * Build-edition switch for UI that only ships in the lab build.
  *
- * The standard build is the default. The lab branch flips `DEFAULT_EDITION`
- * to `lab`; `VITE_IRECON_EDITION` can override it at build time.
+ * The standard build is the default. `VITE_IRECON_EDITION` is set by the
+ * packaging script for each artifact; the fallback is only used by dev/tests.
  */
 export type Edition = 'standard' | 'lab'
 
-const DEFAULT_EDITION: Edition = 'lab'
+const DEFAULT_EDITION: Edition = 'standard'
 
 function configuredEdition(): Edition {
   const value = import.meta.env.VITE_IRECON_EDITION

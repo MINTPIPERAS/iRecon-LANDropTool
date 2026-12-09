@@ -18,6 +18,9 @@ build/
 # PyInstaller sidecar output (rebuilt by scripts/build_installer.py)
 src-tauri/sidecar/
 
+# Edition-suffixed installers copied by scripts/build_installer.py
+release/
+
 # Editor / OS
 .vscode/
 .idea/
