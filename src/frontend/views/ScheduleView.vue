@@ -16,6 +16,7 @@ import {
   scheduleDraft,
   scheduleStatus,
   schedules,
+  settings,
   toggleSchedule,
 } from '../store/transfer'
 
@@ -65,16 +66,23 @@ function scheduleModeLabel(item: {
   time: string
   weekdays: number[]
   date: string
+  time_window?: boolean
+  end_time?: string
 }): string {
-  if (item.mode === 'once') return `${item.date} ${item.time}`
-  if (item.mode === 'daily') return `每天 ${item.time}`
+  const overnight = item.time_window && item.end_time && item.end_time <= item.time ? '（次日）' : ''
+  const span = item.time_window && item.end_time ? `${item.time}–${item.end_time}${overnight}` : item.time
+  if (item.mode === 'once') return `${item.date} ${span}`
+  if (item.mode === 'daily') return `每天 ${span}`
   const days = item.weekdays.map(day => `周${WEEKDAY_LABELS[day] ?? day}`).join('、')
-  return `${days || '每周'} ${item.time}`
+  return `${days || '每周'} ${span}`
 }
 
 function scheduleNextLabel(id: string): string {
   const status = scheduleStatus.value[id]
   if (!status) return '—'
+  if (status.active_window_end_at) {
+    return `进行中，至 ${status.active_window_end_at.replace('T', ' ').slice(11, 16)}`
+  }
   if (status.missed) return '上次未执行'
   return status.next_run_at ? status.next_run_at.replace('T', ' ').slice(0, 16) : '—'
 }
@@ -147,7 +155,7 @@ async function runScheduleItem(id: string) {
         <label class="field wide"><span>来源</span>
           <div class="log-dir-row">
             <input v-model="scheduleDraft.sourcePath" placeholder="选择文件或文件夹" readonly />
-            <button class="inline-action" @click="chooseScheduleSource">文件</button>
+            <button class="inline-action" :disabled="scheduleDraft.timeWindow" @click="chooseScheduleSource">文件</button>
             <button class="inline-action" @click="chooseScheduleFolder">文件夹</button>
           </div>
         </label>
@@ -159,6 +167,12 @@ async function runScheduleItem(id: string) {
             <option v-for="device in devices" :key="device.id" :value="device.id">{{ device.name || device.host }}</option>
           </select>
         </label>
+        <label class="field"><span>发送方式</span>
+          <select v-model="scheduleDraft.timeWindow" class="log-select">
+            <option :value="false">单次时刻</option>
+            <option :value="true">时间段</option>
+          </select>
+        </label>
         <label class="field"><span>模式</span>
           <select v-model="scheduleDraft.mode" class="log-select">
             <option value="once">一次性</option>
@@ -166,13 +180,21 @@ async function runScheduleItem(id: string) {
             <option value="weekly">每周</option>
           </select>
         </label>
-        <label class="field narrow"><span>时间</span>
+        <label class="field narrow"><span>{{ scheduleDraft.timeWindow ? '开始时间' : '时间' }}</span>
           <input v-model="scheduleDraft.time" type="time" />
         </label>
-        <label v-if="scheduleDraft.mode === 'once'" class="field narrow"><span>日期</span>
+        <label v-if="scheduleDraft.timeWindow" class="field narrow"><span>结束时间</span>
+          <input v-model="scheduleDraft.endTime" type="time" />
+        </label>
+        <label v-if="scheduleDraft.mode === 'once'" class="field narrow"><span>{{ scheduleDraft.timeWindow ? '开始日期' : '日期' }}</span>
           <input v-model="scheduleDraft.date" type="date" />
         </label>
       </div>
+      <p v-if="scheduleDraft.timeWindow" class="log-hint">
+        进入时间段后扫描文件夹一次并发送已有内容；到结束时间仍未传完会停止并清理远端 .irecon.part。
+        <template v-if="scheduleDraft.endTime && scheduleDraft.endTime <= scheduleDraft.time">结束时间早于开始时间，将跨到次日。</template>
+        时间段模式仅支持文件夹。
+      </p>
 
       <div v-if="scheduleDraft.mode === 'weekly'" class="weekday-row">
         <span>星期</span>
@@ -235,6 +257,8 @@ async function runScheduleItem(id: string) {
     :mode="picker.mode"
     :multiple="false"
     title="选择定时任务来源"
+    :initial-path="settings.transferRoot"
+    :root-path="settings.transferRoot"
     @close="picker = null"
     @confirm="handlePickerConfirm"
   />

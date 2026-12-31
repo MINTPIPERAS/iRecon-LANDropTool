@@ -10,6 +10,7 @@ from datetime import date
 from pathlib import Path
 from typing import Literal, Sequence
 
+from irecon.transfer.boundary import resolve_transfer_root
 from irecon.transfer.naming import resolve_remote_name
 
 AuthMethod = Literal["password", "key"]
@@ -87,6 +88,8 @@ class ScheduleConfig:
     time: str = "09:00"
     date: str = ""
     weekdays: tuple[int, ...] = ()
+    time_window: bool = False
+    end_time: str = ""
     last_run_at: str = ""
     last_run_status: str = ""
 
@@ -99,7 +102,13 @@ class ScheduleConfig:
             raise ValueError("定时任务 ID 不能为空")
         if self.mode not in SCHEDULE_MODES:
             raise ValueError("定时模式必须是 once、daily 或 weekly")
-        parse_schedule_time(self.time)
+        start = parse_schedule_time(self.time)
+        if self.time_window:
+            if not self.recursive:
+                raise ValueError("时间段定时任务必须选择文件夹来源")
+            end = parse_schedule_time(self.end_time)
+            if start == end:
+                raise ValueError("时间段的开始时间和结束时间不能相同")
         if self.mode == "once":
             try:
                 date.fromisoformat(self.date)
@@ -163,6 +172,9 @@ class AppConfig:
     log_retention_days: int = 14
     schedules: tuple[ScheduleConfig, ...] = ()
     close_to_tray: bool = True
+    companion_a_root: str = r"E:\userdata\temp"
+    companion_b_root: str = r"E:\Imagedata"
+    transfer_root: str = r"E:\userdata"
 
     def __post_init__(self) -> None:
         # Accept plain dicts from JSON and from the API payload, and always
@@ -210,10 +222,24 @@ class AppConfig:
                 raise ValueError(
                     f"定时任务「{schedule.name or schedule.id}」引用的设备不存在"
                 )
+        resolve_transfer_root(self.transfer_root)
         if not 0 <= self.log_retention_days <= 3650:
             raise ValueError("日志保留天数必须在 0 到 3650 之间")
         if self.log_dir.strip() and not Path(self.log_dir).expanduser().is_absolute():
             raise ValueError("日志目录必须是绝对路径")
+        a_root = self.companion_a_root.strip()
+        b_root = self.companion_b_root.strip()
+        if a_root and not Path(a_root).expanduser().is_absolute():
+            raise ValueError("A 目录必须是绝对路径")
+        if b_root and not Path(b_root).expanduser().is_absolute():
+            raise ValueError("B 目录必须是绝对路径")
+        if a_root and b_root:
+            a_path = Path(a_root).expanduser().resolve()
+            b_path = Path(b_root).expanduser().resolve()
+            if a_path == b_path:
+                raise ValueError("A 目录和 B 目录不能相同")
+            if a_path.is_relative_to(b_path) or b_path.is_relative_to(a_path):
+                raise ValueError("A 目录和 B 目录不能互相包含")
 
     def normalized(self) -> "AppConfig":
         """Return a copy with the hotkey canonicalized and devices reconciled.
@@ -231,6 +257,9 @@ class AppConfig:
             "hotkey_key": normalize_key(self.hotkey_key),
             "devices": devices,
             "active_device_id": active_id,
+            "companion_a_root": self.companion_a_root.strip(),
+            "companion_b_root": self.companion_b_root.strip(),
+            "transfer_root": self.transfer_root.strip(),
         }
         active = next((device for device in devices if device.id == active_id), None)
         if active is not None:

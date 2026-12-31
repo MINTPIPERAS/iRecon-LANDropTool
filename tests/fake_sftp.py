@@ -60,6 +60,11 @@ class FakeSFTP:
             raise paramiko.SSHException("extension unsupported")
         self.files[new] = self.files.pop(old)
 
+    def remove(self, path):
+        if path not in self.files:
+            raise OSError(errno.ENOENT, "No such file", path)
+        del self.files[path]
+
     def close(self):
         self.closed = True
 

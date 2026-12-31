@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import threading
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -65,7 +66,9 @@ def test_health_requires_session_token() -> None:
         assert client.get("/health", headers={"X-iRecon-Token": "wrong"}).status_code == 401
         response = client.get("/health", headers=HEADERS)
         assert response.status_code == 200
-        assert response.json() == {"status": "ready"}
+        body = response.json()
+        assert body["status"] == "ready"
+        assert body["edition"] in {"standard", "lab"}
 
 
 def test_non_loopback_requests_are_rejected() -> None:
@@ -385,6 +388,8 @@ def test_config_round_trip_through_api(tmp_path, monkeypatch) -> None:
         current = client.get("/api/config", headers=HEADERS)
         assert current.status_code == 200
         assert current.json()["port"] == 22
+        assert current.json()["companion_a_root"] == r"E:\userdata\temp"
+        assert current.json()["companion_b_root"] == r"E:\Imagedata"
 
         payload = {
             "host": "192.168.1.9",
@@ -395,12 +400,19 @@ def test_config_round_trip_through_api(tmp_path, monkeypatch) -> None:
             "private_key_path": "",
             "hotkey_modifiers": ["ctrl", "shift"],
             "hotkey_key": "f9",
+            "companion_a_root": str(tmp_path / "a"),
+            "companion_b_root": str(tmp_path / "b"),
         }
         updated = client.put("/api/config", json=payload, headers=HEADERS)
         assert updated.status_code == 200
         assert updated.json()["hotkey_key"] == "f9"
+        assert updated.json()["companion_a_root"] == str(tmp_path / "a")
+        assert updated.json()["companion_b_root"] == str(tmp_path / "b")
 
         assert client.put("/api/config", json={**payload, "port": 0}, headers=HEADERS).status_code == 422
+        assert client.put(
+            "/api/config", json={"companion_a_root": "relative"}, headers=HEADERS
+        ).status_code == 400
         assert config_file.exists() is False
 
 
@@ -856,6 +868,67 @@ def key_device(**overrides) -> dict:
     return values
 
 
+def test_config_api_persists_transfer_root(tmp_path, monkeypatch) -> None:
+    captured: dict[str, object] = {}
+    root = tmp_path / "transfer-root"
+    root.mkdir()
+    monkeypatch.setattr(api, "load_config", lambda: api.AppConfig())
+    monkeypatch.setattr(
+        api, "save_config", lambda config: captured.__setitem__("config", config)
+    )
+
+    with make_client() as client:
+        response = client.put(
+            "/api/config",
+            json={"transfer_root": str(root)},
+            headers=HEADERS,
+        )
+
+        assert response.status_code == 200
+        assert response.json()["transfer_root"] == str(root)
+
+    assert captured["config"].transfer_root == str(root)
+
+
+def test_config_api_rejects_missing_transfer_root(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(api, "load_config", lambda: api.AppConfig())
+    monkeypatch.setattr(api, "save_config", lambda config: None)
+
+    with make_client() as client:
+        response = client.put(
+            "/api/config",
+            json={"transfer_root": str(tmp_path / "missing")},
+            headers=HEADERS,
+        )
+
+        assert response.status_code == 400
+        assert "传输根目录不存在" in response.json()["detail"]
+
+
+def test_config_api_rejects_schedule_outside_transfer_root(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    source = tmp_path / "outside.bin"
+    source.write_bytes(b"x")
+    device = key_device()
+    monkeypatch.setattr(api, "load_config", lambda: api.AppConfig())
+    monkeypatch.setattr(api, "save_config", lambda config: None)
+
+    with make_client() as client:
+        response = client.put(
+            "/api/config",
+            json={
+                "transfer_root": str(root),
+                "devices": [device],
+                "schedules": [schedule_payload(source, device)],
+            },
+            headers=HEADERS,
+        )
+
+        assert response.status_code == 400
+        assert "传输根目录" in response.json()["detail"]
+
+
 def test_saving_config_syncs_system_tasks(tmp_path, monkeypatch) -> None:
     synced: list[list] = []
     monkeypatch.setattr(api, "load_config", lambda: api.AppConfig())
@@ -868,7 +941,11 @@ def test_saving_config_syncs_system_tasks(tmp_path, monkeypatch) -> None:
     device = key_device()
 
     with make_client() as client:
-        payload = {"devices": [device], "schedules": [schedule_payload(source, device)]}
+        payload = {
+            "devices": [device],
+            "schedules": [schedule_payload(source, device)],
+            "transfer_root": str(tmp_path),
+        }
         response = client.put("/api/config", json=payload, headers=HEADERS)
 
         assert response.status_code == 200
@@ -903,7 +980,11 @@ def test_password_schedule_requires_a_saved_credential(tmp_path, monkeypatch) ->
     device = key_device(auth_method="password")
 
     with make_client() as client:
-        payload = {"devices": [device], "schedules": [schedule_payload(source, device)]}
+        payload = {
+            "devices": [device],
+            "schedules": [schedule_payload(source, device)],
+            "transfer_root": str(tmp_path),
+        }
         response = client.put("/api/config", json=payload, headers=HEADERS)
 
         assert response.status_code == 400
@@ -936,6 +1017,29 @@ def test_schedule_status_reports_next_run(tmp_path, monkeypatch) -> None:
         assert "system_tasks" in body
 
 
+def test_schedule_status_reports_active_window(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "project"
+    source.mkdir()
+    now = datetime.now()
+    start = (now - timedelta(minutes=1)).strftime("%H:%M")
+    end = (now + timedelta(minutes=5)).strftime("%H:%M")
+    config = api.AppConfig(
+        devices=(DeviceConfig(id="d1", host="h", username="u", auth_method="key"),),
+        schedules=(
+            ScheduleConfig(
+                id="s1", source_path=str(source), recursive=True, device_id="d1",
+                mode="daily", time=start, end_time=end, time_window=True,
+            ),
+        ),
+    )
+    monkeypatch.setattr(api, "load_config", lambda: config)
+
+    with make_client() as client:
+        response = client.get("/api/schedules", headers=HEADERS)
+        assert response.status_code == 200
+        assert response.json()["schedules"][0]["active_window_end_at"]
+
+
 def test_run_schedule_endpoint_dispatches(tmp_path, monkeypatch) -> None:
     source = tmp_path / "a.bin"
     source.write_bytes(b"x")
@@ -952,7 +1056,7 @@ def test_run_schedule_endpoint_dispatches(tmp_path, monkeypatch) -> None:
 
     monkeypatch.setattr(api, "load_config", lambda: config)
     monkeypatch.setattr(
-        api.scheduler, "dispatch_schedule", lambda manager, cfg, item: FakeTask()
+        api.scheduler, "dispatch_schedule", lambda manager, cfg, item, **kwargs: FakeTask()
     )
 
     with make_client() as client:
@@ -968,6 +1072,7 @@ def test_run_endpoint_creates_a_real_transfer_task(tmp_path, monkeypatch) -> Non
     source = tmp_path / "a.bin"
     source.write_bytes(b"abc")
     config = api.AppConfig(
+        transfer_root=str(tmp_path),
         devices=(
             DeviceConfig(id="d1", host="h", username="u", auth_method="key", remote_dir="/incoming"),
         ),
@@ -1043,6 +1148,7 @@ def test_saving_config_preserves_scheduler_run_state(tmp_path, monkeypatch) -> N
     source = tmp_path / "a.bin"
     source.write_bytes(b"x")
     current = api.AppConfig(
+        transfer_root=str(tmp_path),
         devices=(
             DeviceConfig(id="d1", host="h", username="u", auth_method="key", remote_dir="/in"),
         ),
@@ -1062,6 +1168,7 @@ def test_saving_config_preserves_scheduler_run_state(tmp_path, monkeypatch) -> N
 
     with make_client() as client:
         payload = {
+            "transfer_root": str(tmp_path),
             "devices": [
                 {
                     "id": "d1", "host": "h", "username": "u", "auth_method": "key",
@@ -1101,6 +1208,7 @@ def test_saving_config_persists_schedule_remote_name(tmp_path, monkeypatch) -> N
 
     with make_client() as client:
         payload = {
+            "transfer_root": str(tmp_path),
             "devices": [
                 {
                     "id": "d1", "host": "h", "username": "u", "auth_method": "key",
@@ -1129,6 +1237,7 @@ def test_finished_one_shot_stays_disabled(tmp_path, monkeypatch) -> None:
     source = tmp_path / "a.bin"
     source.write_bytes(b"x")
     current = api.AppConfig(
+        transfer_root=str(tmp_path),
         devices=(
             DeviceConfig(id="d1", host="h", username="u", auth_method="key", remote_dir="/in"),
         ),
@@ -1147,6 +1256,7 @@ def test_finished_one_shot_stays_disabled(tmp_path, monkeypatch) -> None:
 
     with make_client() as client:
         payload = {
+            "transfer_root": str(tmp_path),
             "devices": [
                 {
                     "id": "d1", "host": "h", "username": "u", "auth_method": "key",
@@ -1179,6 +1289,7 @@ def test_past_one_shot_schedule_is_rejected(tmp_path, monkeypatch) -> None:
 
     with make_client() as client:
         payload = {
+            "transfer_root": str(tmp_path),
             "devices": [
                 {
                     "id": "d1", "host": "h", "username": "u", "auth_method": "key",

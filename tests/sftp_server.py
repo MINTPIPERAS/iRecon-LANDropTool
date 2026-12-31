@@ -63,10 +63,12 @@ def _make_interface(root: Path):
         def list_folder(self, path):  # type: ignore[no-untyped-def]
             target = self._path(path)
             try:
-                return [
-                    paramiko.SFTPAttributes.from_stat(entry.stat())
-                    for entry in sorted(target.iterdir())
-                ]
+                entries = []
+                for entry in sorted(target.iterdir()):
+                    attrs = paramiko.SFTPAttributes.from_stat(entry.stat())
+                    attrs.filename = entry.name
+                    entries.append(attrs)
+                return entries
             except OSError as exc:
                 return paramiko.SFTPServer.convert_errno(exc.errno)
 

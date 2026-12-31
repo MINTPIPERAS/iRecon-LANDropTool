@@ -19,6 +19,12 @@ const props = defineProps<{
   mode: PickerMode
   multiple: boolean
   title?: string
+  /** Start browsing in this directory instead of the last used one. */
+  initialPath?: string
+  /** Confine browsing to this directory and its descendants. */
+  rootPath?: string
+  /** Confirm button label; defaults to 确定. */
+  confirmLabel?: string
 }>()
 
 const emit = defineEmits<{
@@ -60,7 +66,11 @@ const visibleEntries = computed(() =>
 )
 const selectableEntries = computed(() =>
   visibleEntries.value.filter(entry =>
-    activeMode.value === 'file' ? !entry.is_dir : entry.is_dir,
+    activeMode.value === 'file'
+      ? !entry.is_dir
+      : activeMode.value === 'folder'
+        ? entry.is_dir
+        : true,
   ),
 )
 const allVisibleSelected = computed(
@@ -89,7 +99,36 @@ const currentFolderTitle = computed(() =>
     : '只添加当前文件夹，忽略其他已选条目',
 )
 const dialogTitle = computed(
-  () => props.title || (activeMode.value === 'file' ? '选择文件' : '选择文件夹'),
+  () =>
+    props.title ||
+    (activeMode.value === 'file'
+      ? '选择文件'
+      : activeMode.value === 'folder'
+        ? '选择文件夹'
+        : '选择文件或文件夹'),
+)
+
+const modeNoun = computed(() =>
+  activeMode.value === 'file'
+    ? '文件'
+    : activeMode.value === 'folder'
+      ? '文件夹'
+      : '文件或文件夹',
+)
+
+function normalizedPath(value: string): string {
+  return value.trim().replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
+}
+
+function isWithinRoot(path: string): boolean {
+  if (!props.rootPath) return true
+  const root = normalizedPath(props.rootPath)
+  const target = normalizedPath(path)
+  return target === root || target.startsWith(`${root}\\`)
+}
+
+const parentAllowed = computed(
+  () => Boolean(parentPath.value) && isWithinRoot(parentPath.value ?? ''),
 )
 
 function formatSize(size: number | null): string {
@@ -106,6 +145,7 @@ function formatSize(size: number | null): string {
 }
 
 function isSelectable(entry: FsEntry): boolean {
+  if (activeMode.value === 'any') return true
   return activeMode.value === 'file' ? !entry.is_dir : entry.is_dir
 }
 
@@ -257,6 +297,10 @@ function previewRoots(): FsRoot[] {
 }
 
 async function loadRoots() {
+  if (props.rootPath) {
+    roots.value = [{ label: '指定目录', path: props.rootPath, kind: 'root' }]
+    return
+  }
   if (!isDesktop) {
     roots.value = previewRoots()
     return
@@ -273,6 +317,10 @@ async function loadDirectory(path: string) {
   const requested = path.trim()
   if (!requested) {
     error.value = '请输入目录路径'
+    return
+  }
+  if (!isWithinRoot(requested)) {
+    error.value = `只能浏览指定目录：${props.rootPath}`
     return
   }
   const id = ++requestId
@@ -305,18 +353,20 @@ async function loadDirectory(path: string) {
 
 async function initialize() {
   await loadRoots()
-  const fallback = roots.value.find(root => root.kind === 'home')?.path || roots.value[0]?.path || ''
-  let initial = ''
-  if (isDesktop) {
+  const fallback = props.rootPath
+    ? props.rootPath
+    : roots.value.find(root => root.kind === 'home')?.path || roots.value[0]?.path || ''
+  let initial = props.initialPath?.trim() || ''
+  if (!initial && isDesktop) {
     try {
       initial = localStorage.getItem(STORAGE_KEY) ?? ''
     } catch {
       initial = ''
     }
-  } else {
+  } else if (!initial) {
     initial = 'C:/示例目录'
   }
-  if (!initial) initial = fallback
+  if (!initial || !isWithinRoot(initial)) initial = fallback
   if (!initial) {
     error.value = '无法获取可浏览的位置'
     loading.value = false
@@ -375,10 +425,10 @@ onUnmounted(() => {
         <div class="picker-path-row">
           <button
             class="icon-button small"
-            :disabled="!parentPath || loading"
+            :disabled="!parentAllowed || loading"
             title="上一级"
             aria-label="上一级"
-            @click="parentPath && loadDirectory(parentPath)"
+            @click="parentAllowed && parentPath && loadDirectory(parentPath)"
           >
             <ArrowUp :size="18" />
           </button>
@@ -414,7 +464,7 @@ onUnmounted(() => {
           >{{ root.label }}</button>
         </div>
 
-        <div class="picker-mode-row">
+        <div v-if="props.mode !== 'any'" class="picker-mode-row">
           <div class="auth-toggle picker-mode-toggle">
             <button :class="{ active: activeMode === 'file' }" @click="switchMode('file')">
               <File :size="16" />文件
@@ -464,7 +514,7 @@ onUnmounted(() => {
           </div>
           <div v-else-if="error" class="picker-empty picker-error">{{ error }}</div>
           <div v-else-if="!visibleEntries.length" class="picker-empty">
-            此目录没有匹配的{{ activeMode === 'folder' ? '文件夹' : '文件' }}
+            此目录没有匹配的{{ modeNoun }}
           </div>
           <div
             v-for="entry in visibleEntries"
@@ -535,7 +585,9 @@ onUnmounted(() => {
               @click="selectCurrentFolder"
             >就用当前文件夹</button>
             <button class="inline-action" @click="close">取消</button>
-            <button class="primary-button picker-confirm" :disabled="!canConfirm" @click="confirm">确定</button>
+            <button class="primary-button picker-confirm" :disabled="!canConfirm" @click="confirm">
+              {{ props.confirmLabel || '确定' }}
+            </button>
           </div>
         </div>
         <p v-if="props.multiple && activeMode === 'folder' && selectedFolderCount > 1" class="picker-note picker-footer-note">

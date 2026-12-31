@@ -8,8 +8,11 @@ import ipaddress
 import json
 import logging
 import os
+import posixpath
 import secrets
+import shutil
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -26,7 +29,19 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
-from irecon import browse, credentials, hostkeys, logs, scheduler, usb
+from irecon import (
+    browse,
+    companion,
+    credentials,
+    deletion,
+    dicom_meta,
+    edition,
+    hostkeys,
+    logs,
+    scheduler,
+    usb,
+    workspace,
+)
 from irecon.config import AppConfig, load_config, parse_schedule_time, save_config
 from irecon.transfer import (
     ExportResult,
@@ -36,11 +51,15 @@ from irecon.transfer import (
     TreeResult,
     export_file,
     export_tree,
+    import_file,
+    import_tree,
     scan_directory,
     upload_file,
     upload_tree,
 )
-from irecon.transfer.naming import resolve_remote_name
+from irecon.transfer.boundary import ensure_source_in_transfer_root, ensure_transfer_root
+from irecon.transfer.intake import ensure_source_in_drive, ensure_workspace_ready
+from irecon.transfer.naming import resolve_remote_name, validate_remote_name
 
 # Fixed name: ``python -m irecon.api.app`` would otherwise report __main__ and
 # inherit the root WARNING level, silently dropping every INFO record in dev.
@@ -80,9 +99,9 @@ class ServiceConfig:
 class TransferRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    # ``sftp`` keeps the original one-way upload behaviour; ``usb`` copies to
-    # a removable drive and ignores every SSH field.
-    target: Literal["sftp", "usb"] = "sftp"
+    # ``sftp`` uploads over SSH; ``usb`` exports to a removable drive;
+    # ``usb_import`` copies from a removable drive into the fixed workspace.
+    target: Literal["sftp", "usb", "usb_import"] = "sftp"
     usb_root: str | None = Field(default=None, max_length=32767)
     host: str = Field(default="", max_length=255)
     port: int = Field(default=22, ge=1, le=65535)
@@ -135,6 +154,12 @@ class TransferRequest(BaseModel):
             if not (self.usb_root or "").strip():
                 raise ValueError("导出到 U 盘需要选择 U 盘")
             return self
+        if self.target == "usb_import":
+            if not (self.usb_root or "").strip():
+                raise ValueError("从 U 盘导入需要选择 U 盘")
+            if not self.local_path.strip():
+                raise ValueError("从 U 盘导入需要选择来源文件或文件夹")
+            return self
         missing = [
             label
             for label, value in (
@@ -175,6 +200,28 @@ class EjectRequest(BaseModel):
     path: str = Field(min_length=1, max_length=32767)
 
 
+class DeleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    paths: list[str] = Field(min_length=1, max_length=1000)
+    permanent: bool = False
+
+    @field_validator("paths")
+    @classmethod
+    def validate_paths(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in value:
+            text = item.strip()
+            if not text:
+                raise ValueError("删除路径不能为空")
+            if len(text) > 32767:
+                raise ValueError("删除路径过长")
+            if any(ord(character) < 32 for character in text):
+                raise ValueError("删除路径中不能包含控制字符")
+            cleaned.append(text)
+        return cleaned
+
+
 class TrustRequest(HostKeyRequest):
     fingerprint: str = Field(min_length=1, max_length=255)
 
@@ -208,6 +255,7 @@ class TransferTask:
     verify_total: int = 0
     result: dict[str, Any] | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    cancel_reason: str | None = None
     events: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=256))
     next_event_id: int = 1
     condition: threading.Condition = field(default_factory=threading.Condition)
@@ -215,6 +263,8 @@ class TransferTask:
     last_progress_sent: int = 0
     created_at: float = field(default_factory=time.time)
     source: str = "manual"
+    companion_source: companion.CompanionSource | None = None
+    companion_plan: companion.CompanionPlan | None = None
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -234,6 +284,14 @@ class TransferTask:
             "verify_total": self.verify_total,
             "created_at": self.created_at,
             "source": self.source,
+            "companion": (
+                {
+                    "kind": "dicom_info",
+                    "remote_name": self.companion_plan.remote_name,
+                }
+                if self.companion_plan is not None
+                else None
+            ),
             "result": self.result,
             "request": {
                 "target": self.request.target,
@@ -268,7 +326,17 @@ class TransferManager:
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="irecon-transfer")
 
     def start(self, request: TransferRequest, *, source: str = "manual") -> TransferTask:
+        is_import = request.target == "usb_import"
+        if is_import and not edition.is_lab():
+            raise ValueError("当前版本不提供从 U 盘导入功能")
         local_path = Path(request.local_path).expanduser().resolve()
+        app_config: AppConfig | None = None
+        if not is_import:
+            try:
+                app_config = load_config()
+            except ValueError as exc:
+                raise ValueError(f"无法读取传输目录设置：{exc}") from exc
+            ensure_source_in_transfer_root(local_path, app_config.transfer_root)
         if request.recursive:
             if not local_path.is_dir():
                 raise ValueError("选择的本地文件夹不存在或不是目录")
@@ -276,21 +344,38 @@ class TransferManager:
             raise ValueError("选择的本地文件不存在或不是普通文件")
         resolved_name: str | None = None
         if request.recursive:
-            # Resolve once at task creation so a retry after midnight reuses the
-            # same remote folder and can still resume its .part files.
-            resolved_name = resolve_remote_name(request.remote_name, local_path)
-        drive = (
-            usb.ensure_removable_root(request.usb_root)
-            if request.target == "usb"
-            else None
-        )
+            if is_import:
+                # Imports keep the source folder's own name; no date prefix.
+                resolved_name = validate_remote_name(request.remote_name or local_path.name)
+            else:
+                # Resolve once at task creation so a retry after midnight reuses
+                # the same remote folder and can still resume its .part files.
+                resolved_name = resolve_remote_name(request.remote_name, local_path)
         total = _source_total(request)
-        if request.target == "usb":
+        companion_source = None
+        if request.target == "sftp" and source == "manual":
+            try:
+                if app_config is None:
+                    app_config = load_config()
+                companion_source = companion.resolve_companion_source(
+                    local_path,
+                    recursive=request.recursive,
+                    a_root=app_config.companion_a_root,
+                    b_root=app_config.companion_b_root,
+                    a_remote_name=resolved_name,
+                )
+            except (ValueError, OSError) as exc:
+                logger.info("伴随 DICOM 源解析跳过: %s", exc)
+        if request.target in ("usb", "usb_import"):
+            drive = usb.ensure_removable_root(request.usb_root)
+            if is_import:
+                ensure_source_in_drive(local_path, drive["path"])
+                ensure_workspace_ready(drive["path"])
             stored = request.model_copy(
                 update={
                     "password": None,
                     "remote_name": resolved_name,
-                    "usb_root": drive["path"] if drive else None,
+                    "usb_root": drive["path"],
                 }
             )
             task = TransferTask(
@@ -301,10 +386,15 @@ class TransferManager:
             )
             with self._lock:
                 self._tasks[task.task_id] = task
-            task.publish(status="queued", phase="queued", message="等待导出")
+            task.publish(
+                status="queued",
+                phase="queued",
+                message="等待导入" if is_import else "等待导出",
+            )
             self._executor.submit(self._run, task)
             logger.info(
-                "导出任务入队 %s：%s → %s（U 盘）%s",
+                "%s任务入队 %s：%s → %s（U 盘）%s",
+                "导入" if is_import else "导出",
                 task.task_id,
                 local_path,
                 stored.usb_root,
@@ -333,6 +423,7 @@ class TransferManager:
             password=password,
             total=total,
             source=source,
+            companion_source=companion_source,
         )
         with self._lock:
             self._tasks[task.task_id] = task
@@ -365,8 +456,21 @@ class TransferManager:
             request = previous.request.model_copy(deep=True)
         if overwrite is not None:
             request = request.model_copy(update={"overwrite": overwrite})
-        if request.target == "usb":
+        if request.target == "usb_import" and not edition.is_lab():
+            raise ValueError("当前版本不提供从 U 盘导入功能")
+        app_config: AppConfig | None = None
+        if request.target != "usb_import":
+            try:
+                app_config = load_config()
+            except ValueError as exc:
+                raise ValueError(f"无法读取传输目录设置：{exc}") from exc
+            ensure_source_in_transfer_root(request.local_path, app_config.transfer_root)
+        if request.target in ("usb", "usb_import"):
+            is_import = request.target == "usb_import"
             drive = usb.ensure_removable_root(request.usb_root)
+            if is_import:
+                ensure_source_in_drive(request.local_path, drive["path"])
+                ensure_workspace_ready(drive["path"])
             request = request.model_copy(update={"usb_root": drive["path"]})
             task = TransferTask(
                 task_id=uuid.uuid4().hex,
@@ -376,18 +480,38 @@ class TransferManager:
             )
             with self._lock:
                 self._tasks[task.task_id] = task
-            task.publish(status="queued", phase="queued", message="等待重新导出")
+            task.publish(
+                status="queued",
+                phase="queued",
+                message="等待重新导入" if is_import else "等待重新导出",
+            )
             self._executor.submit(self._run, task)
             return task
         if request.auth_method == "password" and password is None:
             password = credentials.load_password(request.host, request.port, request.username)
         if request.auth_method == "password" and password is None:
             raise ValueError("重试密码认证任务需要重新提供密码")
+        companion_source = None
+        if request.target == "sftp" and previous.source == "manual":
+            try:
+                if app_config is None:
+                    app_config = load_config()
+                companion_source = companion.resolve_companion_source(
+                    request.local_path,
+                    recursive=request.recursive,
+                    a_root=app_config.companion_a_root,
+                    b_root=app_config.companion_b_root,
+                    a_remote_name=request.remote_name,
+                )
+            except (ValueError, OSError) as exc:
+                logger.info("伴随 DICOM 源解析跳过: %s", exc)
         task = TransferTask(
             task_id=uuid.uuid4().hex,
             request=request,
             password=password,
             total=_source_total(request),
+            source=previous.source,
+            companion_source=companion_source,
         )
         with self._lock:
             self._tasks[task.task_id] = task
@@ -407,14 +531,47 @@ class TransferManager:
             )
         return tasks[: max(0, limit)]
 
-    def cancel(self, task_id: str) -> TransferTask | None:
+    def cancel(self, task_id: str, reason: str = "user") -> TransferTask | None:
         task = self.get(task_id)
         if task is None:
             return None
         with task.condition:
             if task.status not in TERMINAL_STATUSES:
+                if task.cancel_reason is None:
+                    task.cancel_reason = reason
                 task.cancel_event.set()
         return task
+
+    def record_window_cleanup(
+        self,
+        task_id: str,
+        *,
+        root: str,
+        removed: int,
+        error: str | None = None,
+    ) -> None:
+        """Attach the post-window remote cleanup result to a terminal task."""
+        task = self.get(task_id)
+        if task is None:
+            return
+        result = dict(task.result or {})
+        result["window_cleanup"] = {
+            "root": root,
+            "removed": removed,
+            "error": error,
+        }
+        if error:
+            task.publish(
+                message="时间段结束，传输已终止，远端临时文件清理失败",
+                error=error,
+                error_code="window_cleanup_failed",
+                result=result,
+            )
+        else:
+            task.publish(
+                message="时间段结束，传输已终止，远端临时文件已清理",
+                result=result,
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -423,12 +580,106 @@ class TransferManager:
             self.cancel(task.task_id)
         self._executor.shutdown(wait=True, cancel_futures=False)
 
+    def _run_companion(
+        self,
+        task: TransferTask,
+        request: TransferRequest,
+        known_hosts: Path | None,
+        primary_size: int,
+    ) -> tuple[dict[str, Any] | None, str | None, int]:
+        """Generate and upload the DICOM info file, or silently skip B.
+
+        Returns ``(serialized_result, error, info_size)``. Generation failures
+        are silent (``error`` is ``None``); an upload failure is returned so the
+        caller can mark the A transfer ``partial`` without losing A's success.
+        """
+        source = task.companion_source
+        if source is None:
+            return None, None, 0
+
+        try:
+            temp_dir = Path(tempfile.mkdtemp(prefix="irecon-dicom-"))
+        except OSError as exc:
+            logger.warning("无法创建 DICOM 临时目录，静默跳过: %s", exc)
+            return None, None, 0
+        generated = False
+        info_size = 0
+        try:
+            task.publish(phase="transferring", message="正在提取 DICOM 信息", current_file=None)
+            info_path = dicom_meta.build_info_file(
+                source.b_path,
+                output_dir=temp_dir,
+                base_name=source.info_name,
+                a_relative=source.a_relative,
+                b_relative=source.b_relative,
+            )
+            if info_path is None:
+                logger.info("B 位置没有可用的 DICOM 信息，静默跳过: %s", source.b_path)
+                return None, None, 0
+
+            info_size = info_path.stat().st_size
+            generated = True
+            plan = companion.CompanionPlan(
+                local_path=info_path,
+                remote_parent=source.remote_parent,
+                remote_name=source.info_name,
+            )
+            task.companion_plan = plan
+            combined_total = primary_size + info_size
+            task.publish(total=combined_total)
+
+            if plan.remote_parent == "inside_a":
+                parent = request.remote_name or Path(request.local_path).name
+                info_remote_dir = posixpath.join(
+                    request.remote_dir.rstrip("/") or "/", parent
+                )
+            else:
+                info_remote_dir = request.remote_dir
+
+            def report_info(sent: int, _total: int) -> None:
+                task.publish(
+                    status="running",
+                    phase="transferring",
+                    sent=primary_size + sent,
+                    total=combined_total,
+                    current_file=f"B/{plan.remote_name}",
+                    message="正在上传 DICOM 信息",
+                )
+
+            result = upload_file(
+                host=request.host,
+                port=request.port,
+                username=request.username,
+                local_path=info_path,
+                remote_dir=info_remote_dir,
+                auth_method=request.auth_method,
+                password=task.password,
+                private_key_path=request.private_key_path,
+                progress=report_info,
+                cancel=task.cancel_event,
+                overwrite=True,
+                replace_existing=True,
+                known_hosts_path=known_hosts,
+                remote_name=plan.remote_name,
+            )
+            return _serialize_result(result), None, info_size
+        except TransferCancelled:
+            raise
+        except Exception as exc:
+            logger.warning("伴随 DICOM 信息处理失败: %s", exc)
+            if generated:
+                return None, str(exc), info_size
+            return None, None, 0
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
     def _run(self, task: TransferTask) -> None:
         request = task.request
         started = time.monotonic()
-        is_usb = request.target == "usb"
-        activity = "正在导出" if is_usb else "正在传输"
-        failure_message = "导出失败" if is_usb else "传输失败"
+        is_import = request.target == "usb_import"
+        is_usb = request.target in ("usb", "usb_import")
+        activity = "正在导入" if is_import else ("正在导出" if is_usb else "正在传输")
+        failure_message = "导入失败" if is_import else ("导出失败" if is_usb else "传输失败")
         task.publish(
             status="running",
             phase="checking" if is_usb else "connecting",
@@ -461,6 +712,52 @@ class TransferManager:
                 except ValueError as exc:
                     raise TransferError(str(exc), code="usb_missing") from exc
                 usb_root = str(drive["path"])
+                if is_import:
+                    ensure_source_in_drive(request.local_path, usb_root)
+                    ensure_workspace_ready(usb_root)
+                    if request.recursive:
+                        tree_result = import_tree(
+                            source_path=request.local_path,
+                            source_root=usb_root,
+                            remote_name=request.remote_name,
+                            progress=report_progress,
+                            file_progress=report_file,
+                            cancel=task.cancel_event,
+                            overwrite=request.overwrite,
+                        )
+                        failed = tree_result.failed_count
+                        task.publish(
+                            status="partial" if failed else "succeeded",
+                            phase="partial" if failed else "completed",
+                            sent=tree_result.size, total=tree_result.size, speed=0.0,
+                            message=(
+                                f"导入完成，{failed} 个文件失败"
+                                if failed
+                                else "导入完成"
+                            ),
+                            current_file=None,
+                            files_done=tree_result.ok_count,
+                            files_total=len(tree_result.files),
+                            result=_serialize_tree_result(tree_result),
+                        )
+                    else:
+                        result = import_file(
+                            source_path=request.local_path,
+                            source_root=usb_root,
+                            progress=report_progress,
+                            cancel=task.cancel_event,
+                            overwrite=request.overwrite,
+                        )
+                        task.publish(
+                            status="succeeded",
+                            phase="completed",
+                            sent=result.size,
+                            total=result.size,
+                            speed=0.0,
+                            message="导入完成",
+                            result=_serialize_export_result(result),
+                        )
+                    return
                 filesystem = str(drive.get("filesystem") or "")
                 if request.recursive:
                     tree_result = export_tree(
@@ -515,16 +812,38 @@ class TransferManager:
                         known_hosts_path=known_hosts,
                     )
                     failed = tree_result.failed_count
-                    task.publish(
-                        status="partial" if failed else "succeeded",
-                        phase="partial" if failed else "completed",
-                        sent=tree_result.size, total=tree_result.size, speed=0.0,
-                        message=f"传输完成，{failed} 个文件失败" if failed else "传输完成",
-                        current_file=None,
-                        files_done=tree_result.ok_count,
-                        files_total=len(tree_result.files),
-                        result=_serialize_tree_result(tree_result),
+                    companion_result, companion_error, info_size = self._run_companion(
+                        task, request, known_hosts, tree_result.size
                     )
+                    result = _serialize_tree_result(tree_result)
+                    if companion_result is not None:
+                        result["companion"] = companion_result
+                    if companion_error:
+                        result["companion"] = {"error": companion_error}
+                    attempted = companion_result is not None or companion_error is not None
+                    sent = tree_result.size + (info_size if companion_result is not None else 0)
+                    total = max(task.total, tree_result.size + info_size)
+                    files_done = tree_result.ok_count + (1 if companion_result is not None else 0)
+                    files_total = len(tree_result.files) + (1 if attempted else 0)
+                    if companion_error:
+                        message = "传输完成，附带 DICOM 信息上传失败"
+                        if failed:
+                            message = f"传输完成，{failed} 个文件失败；附带 DICOM 信息上传失败"
+                        task.publish(
+                            status="partial", phase="partial", sent=sent, total=total,
+                            speed=0.0, message=message, error=companion_error,
+                            error_code="companion_failed", current_file=None,
+                            files_done=files_done, files_total=files_total, result=result,
+                        )
+                    else:
+                        task.publish(
+                            status="partial" if failed else "succeeded",
+                            phase="partial" if failed else "completed",
+                            sent=sent, total=total, speed=0.0,
+                            message=f"传输完成，{failed} 个文件失败" if failed else "传输完成",
+                            current_file=None, files_done=files_done,
+                            files_total=files_total, result=result,
+                        )
                 else:
                     result = upload_file(
                         host=request.host, port=request.port, username=request.username,
@@ -536,14 +855,48 @@ class TransferManager:
                         cancel=task.cancel_event, overwrite=request.overwrite,
                         known_hosts_path=known_hosts,
                     )
-                    task.publish(status="succeeded", phase="completed", sent=result.size, total=result.size,
-                                 speed=0.0, message="传输完成", result=_serialize_result(result))
+                    companion_result, companion_error, info_size = self._run_companion(
+                        task, request, known_hosts, result.size
+                    )
+                    serialized = _serialize_result(result)
+                    if companion_result is not None:
+                        serialized["companion"] = companion_result
+                    if companion_error:
+                        serialized["companion"] = {"error": companion_error}
+                    sent = result.size + (info_size if companion_result is not None else 0)
+                    total = max(task.total, result.size + info_size)
+                    if companion_error:
+                        task.publish(
+                            status="partial", phase="partial", sent=sent, total=total,
+                            speed=0.0, message="传输完成，附带 DICOM 信息上传失败",
+                            error=companion_error, error_code="companion_failed",
+                            result=serialized,
+                        )
+                    else:
+                        task.publish(
+                            status="succeeded", phase="completed", sent=sent,
+                            total=total, speed=0.0, message="传输完成",
+                            result=serialized,
+                        )
         except TransferCancelled as exc:
-            task.publish(status="cancelled", phase="cancelled", message=str(exc), speed=0.0)
+            if task.cancel_reason == "window_expired":
+                task.publish(
+                    status="cancelled",
+                    phase="cancelled",
+                    message="时间段结束，传输已终止",
+                    error_code="window_expired",
+                    speed=0.0,
+                )
+            else:
+                task.publish(status="cancelled", phase="cancelled", message=str(exc), speed=0.0)
         except (TransferError, ValueError) as exc:
             task.publish(status="failed", phase="failed", message=failure_message, error=str(exc),
                          error_code=getattr(
-                             exc, "code", "usb_missing" if is_usb else "transfer_failed"
+                             exc,
+                             "code",
+                             "local_io"
+                             if is_import
+                             else ("usb_missing" if is_usb else "transfer_failed"),
                          ), speed=0.0)
         except Exception as exc:
             logger.exception("Transfer task failed")
@@ -619,6 +972,8 @@ def _preserve_schedule_state(config: AppConfig) -> AppConfig:
             item.mode == previous.mode
             and item.date == previous.date
             and item.time == previous.time
+            and item.time_window == previous.time_window
+            and item.end_time == previous.end_time
         )
         enabled = item.enabled
         if previous.mode == "once" and previous.last_run_at and same_time:
@@ -636,12 +991,19 @@ def _preserve_schedule_state(config: AppConfig) -> AppConfig:
 
 def _validate_schedules(config: AppConfig) -> None:
     """Reject schedules that could never run, before they are saved."""
+    ensure_transfer_root(config.transfer_root)
     now = datetime.now()
     for schedule in config.schedules:
         label = schedule.name or schedule.id
         source = Path(schedule.source_path).expanduser()
         if not source.exists():
             raise ValueError(f"定时任务「{label}」的来源不存在：{source}")
+        if schedule.recursive and not source.is_dir():
+            raise ValueError(f"定时任务「{label}」选择的来源不是文件夹：{source}")
+        try:
+            ensure_source_in_transfer_root(source, config.transfer_root)
+        except ValueError as exc:
+            raise ValueError(f"定时任务「{label}」的{exc}") from exc
         if not schedule.enabled:
             continue
         if schedule.mode == "once":
@@ -665,6 +1027,22 @@ def _validate_schedules(config: AppConfig) -> None:
         if device.auth_method == "password":
             if not credentials.has_password(device.host, device.port, device.username):
                 raise ValueError(f"定时任务「{label}」需要先为该设备保存密码")
+
+
+def _task_uses_paths(task: TransferTask, targets: list[Path]) -> bool:
+    """Whether an active task's source overlaps any deletion target."""
+    try:
+        source = Path(task.request.local_path).expanduser().resolve()
+    except OSError:
+        return False
+    for target in targets:
+        if (
+            source == target
+            or source.is_relative_to(target)
+            or target.is_relative_to(source)
+        ):
+            return True
+    return False
 
 
 def _source_total(request: TransferRequest) -> int:
@@ -760,7 +1138,7 @@ def create_app(
 
     @app.get("/health", dependencies=protected)
     async def health() -> dict[str, str]:
-        return {"status": "ready"}
+        return {"status": "ready", "edition": edition.current_edition()}
 
     @app.get("/api/config", dependencies=protected)
     async def read_config() -> dict[str, Any]:
@@ -811,10 +1189,14 @@ def create_app(
         items = []
         for schedule in config.schedules:
             upcoming = scheduler.next_run_at(schedule, now)
+            active = scheduler.active_window(schedule, now)
             items.append(
                 {
                     "id": schedule.id,
                     "next_run_at": upcoming.isoformat(timespec="seconds") if upcoming else None,
+                    "active_window_end_at": (
+                        active[1].isoformat(timespec="seconds") if active else None
+                    ),
                     "missed": schedule.enabled and scheduler.is_missed(schedule, now),
                     "last_run_at": schedule.last_run_at,
                     "last_run_status": schedule.last_run_status,
@@ -839,7 +1221,11 @@ def create_app(
             raise HTTPException(status_code=400, detail="定时任务的来源路径不存在")
         try:
             task = await asyncio.to_thread(
-                scheduler.dispatch_schedule, transfer_manager, config, schedule
+                scheduler.dispatch_schedule,
+                transfer_manager,
+                config,
+                schedule,
+                immediate=True,
             )
         except (ValueError, credentials.CredentialError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -962,6 +1348,50 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ejected": True, "path": path}
 
+    if edition.is_lab():
+        @app.get("/api/local/scope", dependencies=protected)
+        async def local_scope() -> dict[str, Any]:
+            return await asyncio.to_thread(workspace.describe_workspace)
+
+        @app.post("/api/local/delete", dependencies=protected)
+        async def delete_local(payload: DeleteRequest) -> dict[str, Any]:
+            targets = [
+                Path(item).expanduser().resolve() for item in payload.paths
+            ]
+            active = [
+                task
+                for task in transfer_manager.list_tasks(200)
+                if task.status not in TERMINAL_STATUSES
+            ]
+            if any(task.request.target == "usb_import" for task in active):
+                raise HTTPException(
+                    status_code=400,
+                    detail="有正在进行的导入任务，请等待任务结束后再删除",
+                )
+            for task in active:
+                if _task_uses_paths(task, targets):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="有正在进行的任务正在使用所选文件，请等待任务结束后再删除",
+                    )
+            try:
+                result = await asyncio.to_thread(
+                    deletion.delete_paths, payload.paths, permanent=payload.permanent
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            logger.info(
+                "本机清理：%s（删除 %s 项，失败 %s 项）",
+                "永久删除" if payload.permanent else "回收站",
+                len(result.removed),
+                len(result.failed),
+            )
+            return {
+                "mode": result.mode,
+                "removed": list(result.removed),
+                "failed": list(result.failed),
+            }
+
     @app.post("/api/transfers", status_code=202, dependencies=protected)
     async def create_transfer(payload: TransferRequest) -> dict[str, Any]:
         try:
@@ -1064,6 +1494,8 @@ class SchedulePayload(BaseModel):
     time: str = Field(default="09:00", max_length=5)
     date: str = Field(default="", max_length=10)
     weekdays: list[int] = Field(default_factory=list)
+    time_window: bool = False
+    end_time: str = Field(default="", max_length=5)
     last_run_at: str = Field(default="", max_length=32)
     last_run_status: str = Field(default="", max_length=16)
 
@@ -1085,6 +1517,9 @@ class AppConfigPayload(BaseModel):
     log_retention_days: int = Field(default=14, ge=0, le=3650)
     schedules: list[SchedulePayload] = Field(default_factory=list)
     close_to_tray: bool = True
+    companion_a_root: str = Field(default=r"E:\userdata\temp", max_length=32767)
+    companion_b_root: str = Field(default=r"E:\Imagedata", max_length=32767)
+    transfer_root: str = Field(default=r"E:\userdata", max_length=32767)
 
 
 def _serialize_config(config: AppConfig) -> dict[str, Any]:
@@ -1113,6 +1548,9 @@ def _serialize_config(config: AppConfig) -> dict[str, Any]:
         "active_device_id": config.active_device_id,
         "log_dir": config.log_dir,
         "log_retention_days": config.log_retention_days,
+        "companion_a_root": config.companion_a_root,
+        "companion_b_root": config.companion_b_root,
+        "transfer_root": config.transfer_root,
         "schedules": [
             {
                 "id": schedule.id,
@@ -1128,6 +1566,8 @@ def _serialize_config(config: AppConfig) -> dict[str, Any]:
                 "time": schedule.time,
                 "date": schedule.date,
                 "weekdays": list(schedule.weekdays),
+                "time_window": schedule.time_window,
+                "end_time": schedule.end_time,
                 "last_run_at": schedule.last_run_at,
                 "last_run_status": schedule.last_run_status,
             }

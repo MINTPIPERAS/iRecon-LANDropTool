@@ -1,6 +1,6 @@
 {
   "productName": "iRecon",
-  "version": "0.6.0",
+  "version": "0.6.5",
   "identifier": "com.irecon.desktop",
   "build": {
     "beforeDevCommand": "npm run dev -- --port 1424",

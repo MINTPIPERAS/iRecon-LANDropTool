@@ -460,6 +460,62 @@ describe('transfer store', () => {
     expect(saved!.schedules[0].remote_name).toBe('{date}_project')
   })
 
+  it('persists a time-window folder schedule', async () => {
+    const store = await import('../../src/frontend/store/transfer')
+    store.schedules.value = []
+    store.scheduleDraft.deviceId = 'd1'
+    store.scheduleDraft.sourcePath = 'C:/src/project'
+    store.scheduleDraft.recursive = true
+    store.scheduleDraft.remoteName = '{date}_project'
+    store.scheduleDraft.mode = 'daily'
+    store.scheduleDraft.time = '22:00'
+    store.scheduleDraft.timeWindow = true
+    store.scheduleDraft.endTime = '06:30'
+
+    let saved: Record<string, any> | null = null
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET'
+      if (url.endsWith('/api/config') && method === 'PUT') {
+        saved = JSON.parse(String(init?.body))
+        return new Response(JSON.stringify(saved), { status: 200 })
+      }
+      if (url.endsWith('/api/schedules')) {
+        return new Response(
+          JSON.stringify({ schedules: [], system_tasks: false }),
+          { status: 200 },
+        )
+      }
+      throw new Error(`unexpected request: ${method} ${url}`)
+    })
+
+    expect(await store.addSchedule()).toBeNull()
+    expect(saved!.schedules[0]).toMatchObject({
+      recursive: true,
+      time_window: true,
+      end_time: '06:30',
+      time: '22:00',
+    })
+  })
+
+  it('requires a folder and distinct end time for a time window', async () => {
+    const store = await import('../../src/frontend/store/transfer')
+    store.scheduleDraft.deviceId = 'd1'
+    store.scheduleDraft.sourcePath = 'C:/src/a.bin'
+    store.scheduleDraft.recursive = false
+    store.scheduleDraft.timeWindow = true
+    store.scheduleDraft.time = '22:00'
+    store.scheduleDraft.endTime = '06:00'
+    expect(await store.addSchedule()).toContain('文件夹')
+
+    store.scheduleDraft.sourcePath = 'C:/src/project'
+    store.scheduleDraft.recursive = true
+    store.scheduleDraft.endTime = '22:00'
+    expect(await store.addSchedule()).toContain('不能相同')
+
+    store.scheduleDraft.endTime = ''
+    expect(await store.addSchedule()).toContain('结束时间')
+  })
+
   it('rejects a schedule without a source or target device', async () => {
     const store = await import('../../src/frontend/store/transfer')
     store.scheduleDraft.sourcePath = ''
@@ -492,6 +548,8 @@ describe('transfer store', () => {
         time: '09:00',
         date: '',
         weekdays: [],
+        time_window: false,
+        end_time: '',
         last_run_at: '',
         last_run_status: '',
       },
@@ -535,6 +593,8 @@ describe('transfer store', () => {
         time: '09:00',
         date: '',
         weekdays: [],
+        time_window: false,
+        end_time: '',
         last_run_at: '',
         last_run_status: '',
       },
@@ -603,6 +663,8 @@ describe('transfer store', () => {
         time: '09:00',
         date: '',
         weekdays: [],
+        time_window: false,
+        end_time: '',
         last_run_at: '',
         last_run_status: '',
       },
@@ -932,6 +994,12 @@ describe('transfer store', () => {
       },
     ],
     active_device_id: 'a',
+    log_dir: '',
+    log_retention_days: 14,
+    close_to_tray: true,
+    companion_a_root: 'E:\\userdata\\temp',
+    companion_b_root: 'E:\\Imagedata',
+    transfer_root: 'E:\\userdata',
   }
 
   async function connectedStore() {
@@ -953,12 +1021,18 @@ describe('transfer store', () => {
     // Log settings fall back to the documented defaults.
     expect(store.settings.logDir).toBe('')
     expect(store.settings.logRetentionDays).toBe(14)
+    expect(store.settings.companionARoot).toBe('E:\\userdata\\temp')
+    expect(store.settings.companionBRoot).toBe('E:\\Imagedata')
+    expect(store.settings.transferRoot).toBe('E:\\userdata')
   })
 
   it('persists log settings and refreshes the directory listing', async () => {
     const store = await import('../../src/frontend/store/transfer')
     store.settings.logDir = 'D:/irecon-logs'
     store.settings.logRetentionDays = 7
+    store.settings.companionARoot = 'D:/companion-a'
+    store.settings.companionBRoot = 'D:/companion-b'
+    store.settings.transferRoot = 'D:/userdata'
 
     let saved: Record<string, unknown> | null = null
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
@@ -986,6 +1060,9 @@ describe('transfer store', () => {
     expect(error).toBeNull()
     expect(saved!.log_dir).toBe('D:/irecon-logs')
     expect(saved!.log_retention_days).toBe(7)
+    expect(saved!.companion_a_root).toBe('D:/companion-a')
+    expect(saved!.companion_b_root).toBe('D:/companion-b')
+    expect(saved!.transfer_root).toBe('D:/userdata')
     expect(store.logsInfo.value?.total_size).toBe(10)
     expect(store.logsInfo.value?.files).toHaveLength(1)
   })
@@ -1200,5 +1277,91 @@ describe('transfer store', () => {
     expect(store.phaseLabel(snapshot('sftp-task', 'running', {}))).toBe('正在发送')
     expect(store.errorHint('insufficient_space')).toContain('空间不足')
     expect(store.errorHint('usb_removed')).toContain('U 盘已断开')
+  })
+
+  it('builds a USB import payload without SSH fields', async () => {
+    const store = await import('../../src/frontend/store/transfer')
+    store.destinationTarget.value = 'usb_import'
+    store.usbRoot.value = 'F:\\'
+
+    const filePayload = store.transferPayload({
+      path: 'F:/case/a.bin',
+      kind: 'file',
+      size: 10,
+      fileCount: 1,
+    })
+    expect(filePayload).toEqual({
+      target: 'usb_import',
+      usb_root: 'F:\\',
+      local_path: 'F:/case/a.bin',
+      remote_name: null,
+      overwrite: false,
+      recursive: false,
+    })
+    expect(filePayload.host).toBeUndefined()
+    expect(filePayload.username).toBeUndefined()
+    expect(filePayload.password).toBeUndefined()
+
+    const folderPayload = store.transferPayload({
+      path: 'F:/case-01',
+      kind: 'folder',
+      size: 10,
+      fileCount: 1,
+    })
+    expect(folderPayload).toMatchObject({
+      target: 'usb_import',
+      usb_root: 'F:\\',
+      local_path: 'F:/case-01',
+      remote_name: 'case-01',
+      recursive: true,
+    })
+  })
+
+  it('requires the fixed local scope before importing', async () => {
+    const store = await import('../../src/frontend/store/transfer')
+    store.serviceState.value = 'ready'
+    store.destinationTarget.value = 'usb_import'
+    store.usbRoot.value = 'F:\\'
+    store.queue.value = [
+      { key: 'f:/a.bin', path: 'F:/a.bin', kind: 'file', size: 10, fileCount: 1 },
+    ]
+    store.localScope.value = null
+
+    expect(store.canSend.value).toBe(false)
+    expect(store.sendBlockReason.value).toContain('正在读取')
+
+    store.localScope.value = {
+      root: 'D:\\NMS\\NeuBin\\appdata\\sequence\\pulseq',
+      exists: false,
+      writable: false,
+      total: 0,
+      free: 0,
+    }
+    expect(store.sendBlockReason.value).toContain('导入目录不存在')
+
+    store.localScope.value = {
+      root: 'D:\\NMS\\NeuBin\\appdata\\sequence\\pulseq',
+      exists: true,
+      writable: true,
+      total: 1024 ** 3,
+      free: 1024 ** 3,
+    }
+    expect(store.sendBlockReason.value).toBe('')
+    expect(store.canSend.value).toBe(true)
+
+    store.queue.value[0].size = 2 * 1024 ** 3
+    expect(store.sendBlockReason.value).toContain('空间不足')
+    expect(store.canSend.value).toBe(false)
+  })
+
+  it('labels import tasks separately from exports', async () => {
+    const store = await import('../../src/frontend/store/transfer')
+    const task = snapshot('import-task', 'running', { target: 'usb_import' })
+
+    expect(store.phaseLabel(task)).toBe('正在导入')
+    expect(store.isImportTask(task)).toBe(true)
+    expect(store.isUsbTask(task)).toBe(true)
+    expect(store.phaseLabel({ ...task, status: 'queued' })).toBe('等待导入')
+    expect(store.errorHint('local_io')).toContain('目标目录')
   })
 })

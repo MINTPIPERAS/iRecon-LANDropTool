@@ -18,6 +18,33 @@ def test_defaults_are_valid() -> None:
     config.validate()
     assert config.port == 22
     assert config.auth_method == "key"
+    assert config.companion_a_root == r"E:\userdata\temp"
+    assert config.companion_b_root == r"E:\Imagedata"
+    assert config.transfer_root == r"E:\userdata"
+
+
+def test_transfer_root_must_be_absolute() -> None:
+    with pytest.raises(ValueError, match="传输根目录必须是绝对路径"):
+        AppConfig(transfer_root="relative/path").validate()
+    with pytest.raises(ValueError, match="传输根目录不能为空"):
+        AppConfig(transfer_root="  ").validate()
+
+
+def test_companion_roots_must_be_absolute_and_separate(tmp_path) -> None:
+    with pytest.raises(ValueError, match="A 目录必须是绝对路径"):
+        AppConfig(companion_a_root="relative").validate()
+    with pytest.raises(ValueError, match="B 目录必须是绝对路径"):
+        AppConfig(companion_b_root="relative").validate()
+    with pytest.raises(ValueError, match="不能相同"):
+        AppConfig(
+            companion_a_root=str(tmp_path),
+            companion_b_root=str(tmp_path),
+        ).validate()
+    with pytest.raises(ValueError, match="不能互相包含"):
+        AppConfig(
+            companion_a_root=str(tmp_path),
+            companion_b_root=str(tmp_path / "nested"),
+        ).validate()
 
 
 @pytest.mark.parametrize("port", [0, -1, 65536])
@@ -33,6 +60,9 @@ def test_round_trip_config(tmp_path) -> None:
         username="alice",
         remote_dir="/home/alice/Downloads",
         hotkey_modifiers=("ctrl", "shift"),
+        companion_a_root=str(tmp_path / "a"),
+        companion_b_root=str(tmp_path / "b"),
+        transfer_root=str(tmp_path),
     )
 
     save_config(config, path)

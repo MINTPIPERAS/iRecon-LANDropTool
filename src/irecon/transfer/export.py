@@ -1,10 +1,12 @@
-"""Copy files to a local destination such as a removable USB drive.
+"""Copy files between two local paths.
 
 The SFTP uploader cannot be reused here: it assumes a remote SSH session and
 posix paths. This module keeps the same externally visible behaviour instead:
 ``.irecon.part`` temporary files, resume by partial length, source-change
-checks, overwrite protection, progress callbacks and per-file error isolation
-for directory exports.
+checks, overwrite protection, progress callbacks and per-file error isolation.
+
+The same engine serves PC -> USB exports and USB -> PC imports; :class:`CopyContext`
+only changes the user-facing wording and which error codes are produced.
 """
 
 from __future__ import annotations
@@ -34,6 +36,33 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
+class CopyContext:
+    """Wording and error codes for one copy direction.
+
+    Exports keep the historical ``U 盘``/``导出`` vocabulary and ``usb_*`` error
+    codes; imports use ``目标文件夹``/``导入`` and ``local_io``.
+    """
+
+    target_label: str = "U 盘"
+    action_label: str = "导出"
+    enforce_fat32: bool = True
+    removed_message: str = "U 盘已断开，请重新插入后重试"
+    removed_code: str = "usb_removed"
+    io_code: str = "usb_io"
+
+
+USB_EXPORT = CopyContext()
+LOCAL_IMPORT = CopyContext(
+    target_label="目标文件夹",
+    action_label="导入",
+    enforce_fat32=False,
+    removed_message="目标磁盘不可用，请检查磁盘是否已断开",
+    removed_code="destination_missing",
+    io_code="local_io",
+)
+
+
+@dataclass(frozen=True, slots=True)
 class ExportResult:
     local_path: Path
     target_path: str
@@ -53,9 +82,11 @@ def _format_size(value: int) -> str:
     return f"{amount:.1f} TB"
 
 
-def _check_cancel(check: CancelCheck) -> None:
+def _check_cancel(check: CancelCheck, context: CopyContext = USB_EXPORT) -> None:
     if check():
-        raise TransferCancelled("导出已取消，已保留 U 盘临时文件")
+        raise TransferCancelled(
+            f"{context.action_label}已取消，已保留{context.target_label}临时文件"
+        )
 
 
 def _source_signature(path: Path) -> tuple[int, int]:
@@ -68,35 +99,44 @@ def _is_removed(exc: OSError) -> bool:
     return winerror in _REMOVED_WINERRORS or exc.errno in _REMOVED_ERRNOS
 
 
-def _write_error(exc: OSError) -> TransferError:
+def _write_error(exc: OSError, context: CopyContext = USB_EXPORT) -> TransferError:
     if _is_removed(exc):
-        return TransferError("U 盘已断开，请重新插入后重试", code="usb_removed")
+        return TransferError(context.removed_message, code=context.removed_code)
     if exc.errno == errno.ENOSPC:
-        return TransferError("U 盘空间不足", code="insufficient_space")
+        return TransferError("目标位置空间不足", code="insufficient_space")
     if isinstance(exc, PermissionError):
         return TransferError(
-            "无法写入 U 盘，请检查 U 盘是否只读或被其他程序占用", code="usb_io"
+            f"无法写入{context.target_label}，请检查是否只读或被其他程序占用",
+            code=context.io_code,
         )
-    return TransferError(f"写入 U 盘失败：{exc.strerror or exc}", code="usb_io")
+    return TransferError(
+        f"写入{context.target_label}失败：{exc.strerror or exc}", code=context.io_code
+    )
 
 
-def _ensure_space(destination: Path, needed: int) -> None:
+def _ensure_space(
+    destination: Path, needed: int, context: CopyContext = USB_EXPORT
+) -> None:
     if needed <= 0:
         return
     try:
         free = shutil.disk_usage(destination).free
     except OSError as exc:
-        raise _write_error(exc) from exc
+        raise _write_error(exc, context) from exc
     if free < needed + RESERVE_BYTES:
         raise TransferError(
-            "U 盘空间不足："
+            f"{context.target_label}空间不足："
             f"还需要 {_format_size(needed)}，当前可用 {_format_size(free)}"
             f"（预留 {_format_size(RESERVE_BYTES)}）",
             code="insufficient_space",
         )
 
 
-def _check_fat32(size: int, filesystem: str | None) -> None:
+def _check_fat32(
+    size: int, filesystem: str | None, context: CopyContext = USB_EXPORT
+) -> None:
+    if not context.enforce_fat32:
+        return
     if (filesystem or "").upper() == "FAT32" and size > FAT32_MAX_FILE_SIZE:
         raise TransferError(
             "U 盘是 FAT32 格式，单个文件不能超过 4 GB；"
@@ -113,6 +153,7 @@ def copy_one(
     cancel: CancelCheck | threading.Event | None = None,
     overwrite: bool = False,
     filesystem: str | None = None,
+    context: CopyContext = USB_EXPORT,
 ) -> ExportResult:
     """Copy one file into an existing directory, resuming its ``.part`` file."""
     check = coerce_cancel(cancel)
@@ -121,39 +162,44 @@ def copy_one(
     if not source.is_file():
         raise ValueError("选择的本地文件不存在或不是普通文件")
     if not destination.is_dir():
-        raise ValueError("U 盘未连接或目标文件夹不存在")
+        raise ValueError(f"{context.target_label}未连接或目标文件夹不存在")
 
     final_path = destination / source.name
     partial_path = final_path.with_name(final_path.name + ".irecon.part")
     initial_signature = _source_signature(source)
     total = initial_signature[0]
 
-    _check_cancel(check)
+    _check_cancel(check, context)
     if os.path.normcase(os.path.abspath(source)) == os.path.normcase(
         os.path.abspath(final_path)
     ):
-        raise TransferError("源文件已经在 U 盘的这个位置，无需重复导出", code="same_file")
+        raise TransferError(
+            f"源文件已经在{context.target_label}的这个位置，"
+            f"无需重复{context.action_label}",
+            code="same_file",
+        )
     if final_path.exists() and not overwrite:
-        raise TransferError("U 盘上已有同名文件", code="target_exists")
+        raise TransferError(f"{context.target_label}上已有同名文件", code="target_exists")
 
     try:
         offset = partial_path.stat().st_size if partial_path.is_file() else 0
     except OSError as exc:
-        raise _write_error(exc) from exc
+        raise _write_error(exc, context) from exc
     if offset > total:
         raise TransferError(
-            "U 盘上的临时文件大于源文件，状态冲突；未自动覆盖或截断",
+            f"{context.target_label}上的临时文件大于源文件，"
+            "状态冲突；未自动覆盖或截断",
             code="state_conflict",
         )
-    _check_fat32(total, filesystem)
-    _ensure_space(destination, total - offset)
+    _check_fat32(total, filesystem, context)
+    _ensure_space(destination, total - offset, context)
 
     if offset == total:
         if not partial_path.exists():
             try:
                 partial_path.touch()
             except OSError as exc:
-                raise _write_error(exc) from exc
+                raise _write_error(exc, context) from exc
     else:
         started = time.monotonic()
         try:
@@ -163,7 +209,7 @@ def copy_one(
                 if progress:
                     progress(sent, total)
                 while chunk := source_file.read(CHUNK_SIZE):
-                    _check_cancel(check)
+                    _check_cancel(check, context)
                     partial.write(chunk)
                     sent += len(chunk)
                     if progress:
@@ -173,29 +219,38 @@ def copy_one(
                 # abrupt unplug would lose the buffered tail.
                 os.fsync(partial.fileno())
         except OSError as exc:
-            raise _write_error(exc) from exc
+            raise _write_error(exc, context) from exc
         elapsed = time.monotonic() - started
         if elapsed > 5:
-            logger.info("导出 %s：%s 字节，耗时 %.1fs", source.name, total, elapsed)
+            logger.info(
+                "%s %s：%s 字节，耗时 %.1fs",
+                context.action_label,
+                source.name,
+                total,
+                elapsed,
+            )
 
-    _check_cancel(check)
+    _check_cancel(check, context)
     try:
         current_signature = _source_signature(source)
     except OSError as exc:
         raise TransferError(
-            "源文件在导出期间被移动或删除；已保留 U 盘临时文件", code="local_changed"
+            f"源文件在{context.action_label}期间被移动或删除；已保留临时文件",
+            code="local_changed",
         ) from exc
     if current_signature != initial_signature:
         raise TransferError(
-            "源文件在导出期间发生变化；已保留 U 盘临时文件", code="local_changed"
+            f"源文件在{context.action_label}期间发生变化；已保留临时文件",
+            code="local_changed",
         )
     try:
         written = partial_path.stat().st_size
     except OSError as exc:
-        raise _write_error(exc) from exc
+        raise _write_error(exc, context) from exc
     if written != total:
         raise TransferError(
-            f"U 盘临时文件长度不匹配：期望 {total} 字节，实际 {written} 字节",
+            f"{context.target_label}临时文件长度不匹配："
+            f"期望 {total} 字节，实际 {written} 字节",
             code="verify_failed",
         )
 
@@ -204,12 +259,16 @@ def copy_one(
             os.replace(partial_path, final_path)
         else:
             if final_path.exists():
-                raise TransferError("U 盘上已有同名文件", code="target_exists")
+                raise TransferError(
+                    f"{context.target_label}上已有同名文件", code="target_exists"
+                )
             os.rename(partial_path, final_path)
     except TransferError:
         raise
     except FileExistsError as exc:
-        raise TransferError("U 盘上已有同名文件", code="target_exists") from exc
+        raise TransferError(
+            f"{context.target_label}上已有同名文件", code="target_exists"
+        ) from exc
     except OSError as exc:
         raise TransferError(
             "文件已复制完成，但保存到最终位置时失败；临时文件已保留",
@@ -234,11 +293,12 @@ def export_file(
     progress: ProgressCallback | None = None,
     cancel: CancelCheck | threading.Event | None = None,
     overwrite: bool = False,
+    context: CopyContext = USB_EXPORT,
 ) -> ExportResult:
     """Export one file to the root of a destination (the selected USB drive)."""
     root = Path(destination_root).expanduser()
     if not root.is_dir():
-        raise ValueError("U 盘未连接或目标目录不存在")
+        raise ValueError(f"{context.target_label}未连接或目标目录不存在")
     return copy_one(
         local_path,
         root,
@@ -246,6 +306,7 @@ def export_file(
         cancel=cancel,
         overwrite=overwrite,
         filesystem=filesystem,
+        context=context,
     )
 
 
@@ -260,6 +321,7 @@ def export_tree(
     cancel: CancelCheck | threading.Event | None = None,
     overwrite: bool = False,
     max_files: int = DEFAULT_MAX_FILES,
+    context: CopyContext = USB_EXPORT,
 ) -> TreeResult:
     """Export a folder into ``destination_root/<remote_name>``.
 
@@ -274,7 +336,7 @@ def export_tree(
         raise ValueError("本地文件夹不存在或不是目录")
     root = Path(destination_root).expanduser()
     if not root.is_dir():
-        raise ValueError("U 盘未连接或目标目录不存在")
+        raise ValueError(f"{context.target_label}未连接或目标目录不存在")
 
     scan = scan_directory(source_root, max_files=max_files)
     resolved_name = resolve_remote_name(remote_name, source_root)
@@ -286,18 +348,21 @@ def export_tree(
         os.path.abspath(target_root)
     ):
         raise TransferError(
-            "源文件夹已经在 U 盘的这个位置，无需重复导出", code="same_file"
+            f"源文件夹已经在{context.target_label}的这个位置，"
+            f"无需重复{context.action_label}",
+            code="same_file",
         )
 
-    _ensure_space(root, total)
+    _ensure_space(root, total, context)
     try:
         target_root.mkdir(parents=True, exist_ok=True)
     except FileExistsError as exc:
         raise TransferError(
-            "U 盘上已有同名文件，无法创建文件夹", code="target_exists"
+            f"{context.target_label}上已有同名文件，无法创建文件夹",
+            code="target_exists",
         ) from exc
     except OSError as exc:
-        raise _write_error(exc) from exc
+        raise _write_error(exc, context) from exc
 
     results: list[TreeFileResult] = []
     skipped = list(scan.skipped)
@@ -313,7 +378,9 @@ def export_tree(
 
     for index, item in enumerate(scan.files, start=1):
         if check():
-            raise TransferCancelled("导出已取消，已保留 U 盘临时文件")
+            raise TransferCancelled(
+                f"{context.action_label}已取消，已保留{context.target_label}临时文件"
+            )
         target_dir = (
             target_root.joinpath(*item.rel_dir.split("/"))
             if item.rel_dir
@@ -352,6 +419,7 @@ def export_tree(
                 cancel=check,
                 overwrite=overwrite,
                 filesystem=filesystem,
+                context=context,
             )
             ok_count += 1
             sent_base += item.size
@@ -366,7 +434,7 @@ def export_tree(
         except TransferCancelled:
             raise
         except TransferError as exc:
-            if exc.code in {"usb_removed", "insufficient_space"}:
+            if exc.code in {context.removed_code, "insufficient_space"}:
                 raise
             results.append(
                 TreeFileResult(
@@ -390,8 +458,8 @@ def export_tree(
                 )
             )
         except OSError as exc:
-            mapped = _write_error(exc)
-            if mapped.code in {"usb_removed", "insufficient_space"}:
+            mapped = _write_error(exc, context)
+            if mapped.code in {context.removed_code, "insufficient_space"}:
                 raise mapped from exc
             results.append(
                 TreeFileResult(

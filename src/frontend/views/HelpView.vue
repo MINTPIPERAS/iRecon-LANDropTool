@@ -1,3 +1,7 @@
+<script setup lang="ts">
+import { IS_LAB } from '../edition'
+</script>
+
 <template>
   <div class="page-stack">
     <section class="send-panel">
@@ -20,6 +24,10 @@
       <div class="help-section">
         <h3>直接导出到 U 盘</h3>
         <p>插入 U 盘后，在「发送文件」顶部切到「导出到 U 盘」，选择一个可移动盘即可复制。导出完成后先点「安全弹出」，再拔出 U 盘。</p>
+      </div>
+      <div v-if="IS_LAB" class="help-section">
+        <h3>从 U 盘导入与清理本机数据</h3>
+        <p>切到「从 U 盘导入」后，来源只能选 U 盘内的文件或文件夹，目标固定为 <code>D:\NMS\NeuBin\appdata\sequence\pulseq</code>。下方「本机数据清理」只能删除该目录内的文件，默认进回收站；不会删除 iRecon 的配置、密码或日志。</p>
       </div>
     </section>
 
