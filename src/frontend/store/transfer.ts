@@ -159,6 +159,9 @@ export const settings = reactive({
   logDir: '',
   logRetentionDays: 14,
   closeToTray: true,
+  companionARoot: '',
+  companionBRoot: '',
+  transferRoot: 'E:\\userdata',
 })
 export const logsInfo = ref<LogSummary | null>(null)
 export const autostartEnabled = ref(false)
@@ -178,6 +181,8 @@ export type ScheduleDraft = {
   time: string
   date: string
   weekdays: number[]
+  timeWindow: boolean
+  endTime: string
 }
 
 export const scheduleDraft = reactive<ScheduleDraft>({
@@ -192,6 +197,8 @@ export const scheduleDraft = reactive<ScheduleDraft>({
   time: '09:00',
   date: '',
   weekdays: [],
+  timeWindow: false,
+  endTime: '10:00',
 })
 export const hostKey = ref<HostKeyInfo | null>(null)
 export const passwordSaved = ref(false)
@@ -564,6 +571,9 @@ const ERROR_HINTS: Record<string, string> = {
   local_io: '无法写入目标目录，请检查磁盘空间、目录权限或文件是否被占用。',
   destination_missing: '目标目录不可用，请检查磁盘是否已连接。',
   same_file: '源文件已经在 U 盘的这个位置，无需重复导出。',
+  companion_failed: 'DICOM 信息文件上传失败，主文件已传完；可以点「重新发送」再试。',
+  window_expired: '时间段已结束，未完成的发送已停止，远端临时文件正在清理。',
+  window_cleanup_failed: '时间段已结束，但清理远端临时文件失败，请检查网络后重试。',
 }
 
 /** Plain-language explanation for a transfer error code. */
@@ -801,6 +811,9 @@ function applyConfig(config: SavedConfig) {
   settings.logDir = config.log_dir ?? ''
   settings.logRetentionDays = config.log_retention_days ?? 14
   settings.closeToTray = config.close_to_tray ?? true
+  settings.companionARoot = config.companion_a_root ?? ''
+  settings.companionBRoot = config.companion_b_root ?? ''
+  settings.transferRoot = config.transfer_root ?? 'E:\\userdata'
   schedules.value = Array.isArray(config.schedules) ? config.schedules : []
   void applyCloseToTray(settings.closeToTray)
   if (form.username) void refreshCredentialStatus()
@@ -858,6 +871,9 @@ function savedConfig(value: Hotkey = hotkey.value): SavedConfig {
     log_retention_days: Number(settings.logRetentionDays) || 0,
     schedules: schedules.value,
     close_to_tray: settings.closeToTray,
+    companion_a_root: settings.companionARoot.trim(),
+    companion_b_root: settings.companionBRoot.trim(),
+    transfer_root: settings.transferRoot.trim(),
   }
 }
 
@@ -1084,6 +1100,8 @@ export function resetScheduleDraft() {
   scheduleDraft.time = '09:00'
   scheduleDraft.date = todayIso()
   scheduleDraft.weekdays = []
+  scheduleDraft.timeWindow = false
+  scheduleDraft.endTime = '10:00'
 }
 
 /** Add the draft as a schedule; the backend mirrors it into Task Scheduler. */
@@ -1094,6 +1112,13 @@ export async function addSchedule(): Promise<string | null> {
   if (scheduleDraft.mode === 'once' && !scheduleDraft.date) return '一次性任务需要选择日期'
   if (scheduleDraft.mode === 'weekly' && !scheduleDraft.weekdays.length) {
     return '每周任务至少选择一天'
+  }
+  if (scheduleDraft.timeWindow) {
+    if (!scheduleDraft.recursive) return '时间段任务需要选择文件夹'
+    if (!scheduleDraft.endTime) return '时间段任务需要选择结束时间'
+    if (scheduleDraft.endTime === (scheduleDraft.time || '09:00')) {
+      return '开始时间和结束时间不能相同'
+    }
   }
   const remoteName = scheduleDraft.recursive
     ? scheduleDraft.remoteName.trim() || defaultScheduleFolderName(source)
@@ -1120,6 +1145,8 @@ export async function addSchedule(): Promise<string | null> {
       scheduleDraft.mode === 'weekly'
         ? [...scheduleDraft.weekdays].sort((left, right) => left - right)
         : [],
+    time_window: scheduleDraft.timeWindow,
+    end_time: scheduleDraft.timeWindow ? scheduleDraft.endTime : '',
     last_run_at: '',
     last_run_status: '',
   }

@@ -35,6 +35,16 @@ export type TransferResult = {
   failed_count?: number
   skipped?: { path: string; reason: string }[]
   files?: TreeFileResult[]
+  companion?: TransferCompanion | null
+}
+
+export type TransferCompanion = {
+  kind?: string
+  remote_name?: string
+  remote_path?: string
+  size?: number
+  sha256?: string | null
+  error?: string
 }
 
 export type TransferRequest = {
@@ -71,6 +81,7 @@ export type TransferSnapshot = {
   verify_total: number
   created_at: number
   source: 'manual' | 'schedule'
+  companion?: { kind: string; remote_name: string } | null
   result: TransferResult | null
   request: Omit<TransferRequest, 'password' | 'remember_password'>
 }
@@ -185,6 +196,8 @@ export type ScheduleConfig = {
   time: string
   date: string
   weekdays: number[]
+  time_window: boolean
+  end_time: string
   last_run_at: string
   last_run_status: string
 }
@@ -192,6 +205,7 @@ export type ScheduleConfig = {
 export type ScheduleStatus = {
   id: string
   next_run_at: string | null
+  active_window_end_at?: string | null
   missed: boolean
   last_run_at: string
   last_run_status: string
@@ -218,6 +232,9 @@ export type SavedConfig = {
   log_retention_days: number
   schedules: ScheduleConfig[]
   close_to_tray: boolean
+  companion_a_root: string
+  companion_b_root: string
+  transfer_root: string
 }
 
 export class ApiError extends Error {

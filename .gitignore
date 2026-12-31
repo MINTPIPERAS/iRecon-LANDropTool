@@ -27,3 +27,6 @@ release/
 .zcode/
 Thumbs.db
 Desktop.ini
+
+# example
+example/

@@ -43,6 +43,15 @@ def test_new_upload_verifies_and_publishes(tmp_path):
     assert sftp.closed and client.closed
 
 
+def test_upload_file_can_rename_remote_target(tmp_path):
+    data = b"renamed file contents"
+    result, _, sftp, _ = run_upload(tmp_path, data, remote_name="payload_info.json")
+
+    assert result.remote_path == "/home/alice/Downloads/payload_info.json"
+    assert sftp.files == {result.remote_path: data}
+    assert sftp.opens[0] == (result.remote_path + ".irecon.part", "ab")
+
+
 def test_new_empty_file_is_published(tmp_path):
     result, _, sftp, _ = run_upload(tmp_path, b"")
 
@@ -136,6 +145,25 @@ def test_unsupported_atomic_overwrite_keeps_old_file_and_partial(tmp_path):
 
     assert sftp.files[final] == b"old"
     assert sftp.files[partial] == b"replacement"
+
+
+def test_replace_existing_falls_back_without_posix_rename(tmp_path):
+    local = tmp_path / "payload.bin"
+    local.write_bytes(b"replacement")
+    final = "/home/alice/Downloads/payload.bin"
+    partial = final + ".irecon.part"
+    sftp = FakeSFTP({final: b"old"}, posix_rename_supported=False)
+    client = FakeSSHClient(sftp)
+
+    result = upload_file(
+        host="host", username="alice", local_path=local,
+        remote_dir="/home/alice/Downloads", overwrite=True, replace_existing=True,
+        client_factory=lambda: client,
+    )
+
+    assert result.remote_path == final
+    assert sftp.files == {final: b"replacement"}
+    assert partial not in sftp.files
 
 
 def test_cancellation_preserves_partial_and_closes_connections(tmp_path):

@@ -460,6 +460,62 @@ describe('transfer store', () => {
     expect(saved!.schedules[0].remote_name).toBe('{date}_project')
   })
 
+  it('persists a time-window folder schedule', async () => {
+    const store = await import('../../src/frontend/store/transfer')
+    store.schedules.value = []
+    store.scheduleDraft.deviceId = 'd1'
+    store.scheduleDraft.sourcePath = 'C:/src/project'
+    store.scheduleDraft.recursive = true
+    store.scheduleDraft.remoteName = '{date}_project'
+    store.scheduleDraft.mode = 'daily'
+    store.scheduleDraft.time = '22:00'
+    store.scheduleDraft.timeWindow = true
+    store.scheduleDraft.endTime = '06:30'
+
+    let saved: Record<string, any> | null = null
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET'
+      if (url.endsWith('/api/config') && method === 'PUT') {
+        saved = JSON.parse(String(init?.body))
+        return new Response(JSON.stringify(saved), { status: 200 })
+      }
+      if (url.endsWith('/api/schedules')) {
+        return new Response(
+          JSON.stringify({ schedules: [], system_tasks: false }),
+          { status: 200 },
+        )
+      }
+      throw new Error(`unexpected request: ${method} ${url}`)
+    })
+
+    expect(await store.addSchedule()).toBeNull()
+    expect(saved!.schedules[0]).toMatchObject({
+      recursive: true,
+      time_window: true,
+      end_time: '06:30',
+      time: '22:00',
+    })
+  })
+
+  it('requires a folder and distinct end time for a time window', async () => {
+    const store = await import('../../src/frontend/store/transfer')
+    store.scheduleDraft.deviceId = 'd1'
+    store.scheduleDraft.sourcePath = 'C:/src/a.bin'
+    store.scheduleDraft.recursive = false
+    store.scheduleDraft.timeWindow = true
+    store.scheduleDraft.time = '22:00'
+    store.scheduleDraft.endTime = '06:00'
+    expect(await store.addSchedule()).toContain('文件夹')
+
+    store.scheduleDraft.sourcePath = 'C:/src/project'
+    store.scheduleDraft.recursive = true
+    store.scheduleDraft.endTime = '22:00'
+    expect(await store.addSchedule()).toContain('不能相同')
+
+    store.scheduleDraft.endTime = ''
+    expect(await store.addSchedule()).toContain('结束时间')
+  })
+
   it('rejects a schedule without a source or target device', async () => {
     const store = await import('../../src/frontend/store/transfer')
     store.scheduleDraft.sourcePath = ''
@@ -492,6 +548,8 @@ describe('transfer store', () => {
         time: '09:00',
         date: '',
         weekdays: [],
+        time_window: false,
+        end_time: '',
         last_run_at: '',
         last_run_status: '',
       },
@@ -535,6 +593,8 @@ describe('transfer store', () => {
         time: '09:00',
         date: '',
         weekdays: [],
+        time_window: false,
+        end_time: '',
         last_run_at: '',
         last_run_status: '',
       },
@@ -603,6 +663,8 @@ describe('transfer store', () => {
         time: '09:00',
         date: '',
         weekdays: [],
+        time_window: false,
+        end_time: '',
         last_run_at: '',
         last_run_status: '',
       },
@@ -932,6 +994,12 @@ describe('transfer store', () => {
       },
     ],
     active_device_id: 'a',
+    log_dir: '',
+    log_retention_days: 14,
+    close_to_tray: true,
+    companion_a_root: 'E:\\userdata\\temp',
+    companion_b_root: 'E:\\Imagedata',
+    transfer_root: 'E:\\userdata',
   }
 
   async function connectedStore() {
@@ -953,12 +1021,18 @@ describe('transfer store', () => {
     // Log settings fall back to the documented defaults.
     expect(store.settings.logDir).toBe('')
     expect(store.settings.logRetentionDays).toBe(14)
+    expect(store.settings.companionARoot).toBe('E:\\userdata\\temp')
+    expect(store.settings.companionBRoot).toBe('E:\\Imagedata')
+    expect(store.settings.transferRoot).toBe('E:\\userdata')
   })
 
   it('persists log settings and refreshes the directory listing', async () => {
     const store = await import('../../src/frontend/store/transfer')
     store.settings.logDir = 'D:/irecon-logs'
     store.settings.logRetentionDays = 7
+    store.settings.companionARoot = 'D:/companion-a'
+    store.settings.companionBRoot = 'D:/companion-b'
+    store.settings.transferRoot = 'D:/userdata'
 
     let saved: Record<string, unknown> | null = null
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
@@ -986,6 +1060,9 @@ describe('transfer store', () => {
     expect(error).toBeNull()
     expect(saved!.log_dir).toBe('D:/irecon-logs')
     expect(saved!.log_retention_days).toBe(7)
+    expect(saved!.companion_a_root).toBe('D:/companion-a')
+    expect(saved!.companion_b_root).toBe('D:/companion-b')
+    expect(saved!.transfer_root).toBe('D:/userdata')
     expect(store.logsInfo.value?.total_size).toBe(10)
     expect(store.logsInfo.value?.files).toHaveLength(1)
   })

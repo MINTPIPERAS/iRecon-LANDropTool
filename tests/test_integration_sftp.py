@@ -9,7 +9,7 @@ import paramiko
 import pytest
 
 from irecon import hostkeys
-from irecon.transfer import TransferError, upload_file, upload_tree
+from irecon.transfer import TransferError, cleanup_remote_parts, upload_file, upload_tree
 
 from sftp_server import LocalSftpServer
 
@@ -222,3 +222,43 @@ def test_trust_rejects_mismatched_fingerprint(tmp_path, server, monkeypatch) -> 
 
     with pytest.raises(hostkeys.HostKeyError, match="指纹已变化"):
         hostkeys.trust("127.0.0.1", sftp.port, "SHA256:not-the-real-one", timeout=10)
+
+
+def test_real_cleanup_removes_only_target_parts(tmp_path, server) -> None:
+    sftp, remote = server
+    known_hosts = sftp.write_known_hosts(tmp_path / "known_hosts")
+    target = remote / "incoming" / "window"
+    (target / "nested").mkdir(parents=True)
+    (target / "keep.txt").write_bytes(b"final")
+    (target / "nested" / "a.bin.irecon.part").write_bytes(b"partial")
+    (target / "b.bin.irecon.part").write_bytes(b"partial")
+    outside = remote / "incoming" / "other"
+    outside.mkdir(parents=True)
+    (outside / "c.bin.irecon.part").write_bytes(b"other")
+
+    removed = cleanup_remote_parts(
+        host="127.0.0.1",
+        port=sftp.port,
+        username="lin",
+        password=PASSWORD,
+        auth_method="password",
+        remote_root="/incoming/window",
+        known_hosts_path=known_hosts,
+        connect_timeout=10,
+    )
+
+    assert removed == 2
+    assert (target / "keep.txt").read_bytes() == b"final"
+    assert not (target / "b.bin.irecon.part").exists()
+    assert not (target / "nested" / "a.bin.irecon.part").exists()
+    assert (outside / "c.bin.irecon.part").exists()
+    assert cleanup_remote_parts(
+        host="127.0.0.1",
+        port=sftp.port,
+        username="lin",
+        password=PASSWORD,
+        auth_method="password",
+        remote_root="/incoming/missing",
+        known_hosts_path=known_hosts,
+        connect_timeout=10,
+    ) == 0

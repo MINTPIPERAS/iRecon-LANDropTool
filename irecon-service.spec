@@ -37,6 +37,8 @@ hiddenimports = [
     "paramiko",
     "cryptography",
     "nacl",
+    # DICOM header extraction for the lab companion transfer.
+    "pydicom",
 ]
 hiddenimports += collect_submodules("irecon")
 

@@ -15,6 +15,16 @@ from irecon.config import AppConfig, DeviceConfig, ScheduleConfig
 from irecon.transfer import TransferError, TransferResult
 
 
+@pytest.fixture(autouse=True)
+def _skip_transfer_boundary(monkeypatch):
+    """Scheduler math/dispatch unit tests use synthetic source paths."""
+    monkeypatch.setattr(
+        scheduler,
+        "ensure_source_in_transfer_root",
+        lambda source, root: source,
+    )
+
+
 def schedule(**overrides) -> ScheduleConfig:
     values = {
         "id": "s1",

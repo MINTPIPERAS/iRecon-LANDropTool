@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+import posixpath
 import subprocess
 import sys
 import threading
@@ -33,7 +34,15 @@ from irecon.config import (
     parse_schedule_time,
     save_config,
 )
-from irecon.transfer import TransferCancelled, TransferError, upload_file, upload_tree
+from irecon.transfer import (
+    TransferCancelled,
+    TransferError,
+    cleanup_remote_parts,
+    upload_file,
+    upload_tree,
+)
+from irecon.transfer.boundary import ensure_source_in_transfer_root
+from irecon.transfer.naming import resolve_remote_name
 
 logger = logging.getLogger(__name__)
 
@@ -86,9 +95,80 @@ def _previous_occurrence(schedule: ScheduleConfig, now: datetime) -> datetime | 
     return None
 
 
+def window_duration(schedule: ScheduleConfig) -> timedelta:
+    """Length of a daily/weekly/once time window (up to 24 hours)."""
+    start_hour, start_minute = parse_schedule_time(schedule.time)
+    end_hour, end_minute = parse_schedule_time(schedule.end_time)
+    start = start_hour * 60 + start_minute
+    end = end_hour * 60 + end_minute
+    if end <= start:
+        end += 24 * 60
+    return timedelta(minutes=end - start)
+
+
+def window_bounds(schedule: ScheduleConfig, start_day: date) -> tuple[datetime, datetime]:
+    """Window bounds for a window whose start date is ``start_day``."""
+    start_hour, start_minute = parse_schedule_time(schedule.time)
+    start = datetime.combine(start_day, clock_time(start_hour, start_minute))
+    return start, start + window_duration(schedule)
+
+
+def _day_matches(schedule: ScheduleConfig, day: date) -> bool:
+    if schedule.mode == "daily":
+        return True
+    if schedule.mode == "weekly":
+        return day.weekday() in schedule.weekdays
+    if schedule.mode == "once":
+        try:
+            return day == date.fromisoformat(schedule.date)
+        except ValueError:
+            return False
+    return False
+
+
+def active_window(
+    schedule: ScheduleConfig, now: datetime | None = None
+) -> tuple[datetime, datetime] | None:
+    """Return the window containing ``now``, including a previous-day start."""
+    if not schedule.time_window:
+        return None
+    current = now or datetime.now()
+    for offset in (0, 1):
+        day = current.date() - timedelta(days=offset)
+        if not _day_matches(schedule, day):
+            continue
+        start, end = window_bounds(schedule, day)
+        if start <= current < end:
+            return start, end
+    return None
+
+
+def next_window_start(
+    schedule: ScheduleConfig, now: datetime | None = None
+) -> datetime | None:
+    current = now or datetime.now()
+    if schedule.mode == "once":
+        try:
+            day = date.fromisoformat(schedule.date)
+        except ValueError:
+            return None
+        start, _ = window_bounds(schedule, day)
+        return start if start > current else None
+    for offset in range(0, 9):
+        day = current.date() + timedelta(days=offset)
+        if not _day_matches(schedule, day):
+            continue
+        start, _ = window_bounds(schedule, day)
+        if start > current:
+            return start
+    return None
+
+
 def next_run_at(schedule: ScheduleConfig, now: datetime | None = None) -> datetime | None:
     """The next moment this schedule fires, or ``None`` for a used-up once task."""
     current = now or datetime.now()
+    if schedule.time_window:
+        return next_window_start(schedule, current)
     if schedule.mode == "once":
         try:
             day = date.fromisoformat(schedule.date)
@@ -122,7 +202,13 @@ def _last_run(schedule: ScheduleConfig) -> datetime | None:
 def due_at(schedule: ScheduleConfig, now: datetime | None = None) -> datetime | None:
     """The latest scheduled moment that has not been recorded as started."""
     current = now or datetime.now()
-    occurrence = _previous_occurrence(schedule, current)
+    if schedule.time_window:
+        active = active_window(schedule, current)
+        if active is None:
+            return None
+        occurrence = active[0]
+    else:
+        occurrence = _previous_occurrence(schedule, current)
     if occurrence is None:
         return None
     last = _last_run(schedule)
@@ -134,6 +220,24 @@ def due_at(schedule: ScheduleConfig, now: datetime | None = None) -> datetime | 
 def is_missed(schedule: ScheduleConfig, now: datetime | None = None) -> bool:
     """True when a scheduled moment slipped past the in-app grace window."""
     current = now or datetime.now()
+    if schedule.time_window:
+        if active_window(schedule, current) is not None:
+            return False
+        latest: datetime | None = None
+        for offset in range(0, 8):
+            day = current.date() - timedelta(days=offset)
+            if not _day_matches(schedule, day):
+                continue
+            start, end = window_bounds(schedule, day)
+            if start <= current:
+                latest = start
+                if end < current:
+                    break
+                return False
+        if latest is None:
+            return False
+        last = _last_run(schedule)
+        return last is None or last < latest
     occurrence = due_at(schedule, current)
     return occurrence is not None and current - occurrence > DUE_GRACE
 
@@ -373,20 +477,68 @@ def _resolve(schedule: ScheduleConfig, config: AppConfig):
     return device, password
 
 
-def dispatch_schedule(manager, config: AppConfig, schedule: ScheduleConfig):
+def _window_name(schedule: ScheduleConfig, window_start: datetime) -> str:
+    local_path = Path(schedule.source_path).expanduser()
+    return resolve_remote_name(
+        schedule.remote_name, local_path, today=window_start.date()
+    )
+
+
+def _remote_root(remote_dir: str, resolved_name: str) -> str:
+    return posixpath.join(remote_dir.rstrip("/") or "/", resolved_name)
+
+
+def _cleanup_target(device, password, remote_root: str) -> int:
+    known_hosts = hostkeys.known_hosts_path()
+    return cleanup_remote_parts(
+        host=device.host,
+        port=device.port,
+        username=device.username,
+        remote_root=remote_root,
+        auth_method=device.auth_method,
+        password=password,
+        private_key_path=device.private_key_path or None,
+        known_hosts_path=known_hosts if known_hosts.is_file() else None,
+    )
+
+
+def dispatch_schedule(
+    manager,
+    config: AppConfig,
+    schedule: ScheduleConfig,
+    *,
+    immediate: bool = False,
+    now: datetime | None = None,
+):
     """Queue a schedule through the normal transfer manager (progress in the UI)."""
     from irecon.api.app import TransferRequest  # local import avoids a cycle
 
+    ensure_source_in_transfer_root(schedule.source_path, config.transfer_root)
     device, password = _resolve(schedule, config)
     target = schedule.remote_dir.strip() or device.remote_dir.strip()
     if not target:
         raise ValueError("该设备与定时任务都没有设置目标目录")
+    current = now or datetime.now()
+    window_end: datetime | None = None
+    cleanup_root: str | None = None
+    remote_name = schedule.remote_name or None
+    if schedule.time_window:
+        if immediate:
+            window_start = current
+            window_end = current + window_duration(schedule)
+        else:
+            active = active_window(schedule, current)
+            if active is None:
+                raise ValueError("当前不在该定时任务的时间段内")
+            window_start, window_end = active
+        remote_name = _window_name(schedule, window_start)
+        cleanup_root = _remote_root(target, remote_name)
     request = TransferRequest(
         host=device.host,
         port=device.port,
         username=device.username,
         remote_dir=target,
-        remote_name=schedule.remote_name or None,
+        remote_name=remote_name,
         local_path=schedule.source_path,
         auth_method=device.auth_method,
         password=password,
@@ -396,10 +548,25 @@ def dispatch_schedule(manager, config: AppConfig, schedule: ScheduleConfig):
     )
     task = manager.start(request, source="schedule")
     logger.info("定时任务派发 %s → 任务 %s", schedule.name or schedule.id, task.task_id)
-    save_run_result(schedule.id, "running")
-    threading.Thread(
-        target=_watch_result, args=(manager, task, schedule.id), daemon=True
-    ).start()
+    save_run_result(schedule.id, "running", current)
+    if schedule.time_window:
+        threading.Thread(
+            target=_watch_window,
+            args=(
+                manager,
+                task,
+                schedule.id,
+                window_end,
+                cleanup_root,
+                device,
+                password,
+            ),
+            daemon=True,
+        ).start()
+    else:
+        threading.Thread(
+            target=_watch_result, args=(manager, task, schedule.id), daemon=True
+        ).start()
     return task
 
 
@@ -422,6 +589,102 @@ def _watch_result(manager, task, schedule_id: str) -> None:
             return
 
 
+def _task_remote_root(task) -> str | None:
+    request = task.request
+    if getattr(request, "target", "sftp") != "sftp":
+        return None
+    base = (request.remote_dir or "").rstrip("/") or "/"
+    if not request.recursive:
+        return posixpath.normpath(base)
+    name = request.remote_name or Path(request.local_path).name
+    return posixpath.normpath(posixpath.join(base, name))
+
+
+def _remote_paths_overlap(left: str, right: str) -> bool:
+    left = posixpath.normpath(left).rstrip("/") or "/"
+    right = posixpath.normpath(right).rstrip("/") or "/"
+    if left == right:
+        return True
+    return left.startswith(right.rstrip("/") + "/") or right.startswith(
+        left.rstrip("/") + "/"
+    )
+
+
+def _window_target_busy(manager, task_id: str, cleanup_root: str) -> bool:
+    lister = getattr(manager, "list_tasks", None)
+    if lister is None:
+        return False
+    for other in lister(500):
+        if other.task_id == task_id:
+            continue
+        with other.condition:
+            status = other.status
+        if status in TERMINAL_STATUSES:
+            continue
+        root = _task_remote_root(other)
+        if root is not None and _remote_paths_overlap(root, cleanup_root):
+            return True
+    return False
+
+
+def _watch_window(
+    manager,
+    task,
+    schedule_id: str,
+    end_at: datetime,
+    cleanup_root: str,
+    device,
+    password: str | None,
+) -> None:
+    """Stop an unfinished time-window task at its deadline, then clean parts."""
+    expired = False
+    status = "failed"
+    while True:
+        current = manager.get(task.task_id)
+        if current is None:
+            return
+        with current.condition:
+            status = current.status
+        if status in TERMINAL_STATUSES:
+            break
+        if not expired and datetime.now() >= end_at:
+            manager.cancel(task.task_id, reason="window_expired")
+            expired = True
+        time.sleep(0.25)
+
+    cleanup_error: str | None = None
+    removed = 0
+    if expired:
+        if _window_target_busy(manager, task.task_id, cleanup_root):
+            cleanup_error = "其他传输正在使用该远端目标文件夹，未清理临时文件"
+            logger.warning(
+                "跳过时间段清理 %s：%s", cleanup_root, cleanup_error
+            )
+        else:
+            try:
+                removed = _cleanup_target(device, password, cleanup_root)
+            except Exception as exc:  # noqa: BLE001 - report, never kill silently
+                cleanup_error = str(exc)
+                logger.warning(
+                    "时间段结束清理 %s 的远端临时文件失败：%s", cleanup_root, exc
+                )
+        try:
+            manager.record_window_cleanup(
+                task.task_id,
+                root=cleanup_root,
+                removed=removed,
+                error=cleanup_error,
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("记录时间段清理结果失败")
+        if cleanup_error:
+            status = "failed"
+    try:
+        save_run_result(schedule_id, status)
+    except Exception:  # noqa: BLE001
+        logger.exception("记录时间段任务结果失败")
+
+
 def run_once(schedule_id: str) -> int:
     """Headless execution used by ``--run-schedule``; returns a process exit code."""
     try:
@@ -437,6 +700,12 @@ def run_once(schedule_id: str) -> int:
 
     label = schedule.name or schedule.id
     try:
+        ensure_source_in_transfer_root(schedule.source_path, config.transfer_root)
+    except ValueError as exc:
+        logger.error("定时任务 %s 的来源越界：%s", label, exc)
+        save_run_result(schedule_id, "failed")
+        return 1
+    try:
         device, password = _resolve(schedule, config)
     except (ValueError, credentials.CredentialError) as exc:
         logger.error("定时任务 %s 无法执行：%s", label, exc)
@@ -444,6 +713,38 @@ def run_once(schedule_id: str) -> int:
         return 3
 
     known_hosts = hostkeys.known_hosts_path()
+    target = schedule.remote_dir.strip() or device.remote_dir
+    remote_name: str | None = schedule.remote_name or None
+    cleanup_root: str | None = None
+    cancel_event: threading.Event | None = None
+    expired = threading.Event()
+    timer: threading.Timer | None = None
+
+    if schedule.time_window:
+        current = datetime.now()
+        active = active_window(schedule, current)
+        if active is None:
+            logger.warning("定时任务 %s 当前不在时间段内，跳过", label)
+            save_run_result(schedule_id, "failed", current)
+            if schedule.mode == "once":
+                delete_task(schedule.id)
+            return 1
+        window_start, window_end = active
+        remote_name = _window_name(schedule, window_start)
+        cleanup_root = _remote_root(target, remote_name)
+        cancel_event = threading.Event()
+
+        def expire() -> None:
+            expired.set()
+            cancel_event.set()
+
+        timer = threading.Timer(
+            max(0.0, (window_end - current).total_seconds()), expire
+        )
+        timer.daemon = True
+        timer.start()
+        save_run_result(schedule_id, "running", current)
+
     status = "failed"
     try:
         if schedule.recursive:
@@ -452,12 +753,13 @@ def run_once(schedule_id: str) -> int:
                 port=device.port,
                 username=device.username,
                 local_path=schedule.source_path,
-                remote_dir=schedule.remote_dir.strip() or device.remote_dir,
-                remote_name=schedule.remote_name or None,
+                remote_dir=target,
+                remote_name=remote_name,
                 auth_method=device.auth_method,
                 password=password,
                 private_key_path=device.private_key_path or None,
                 known_hosts_path=known_hosts if known_hosts.is_file() else None,
+                cancel=cancel_event,
                 overwrite=schedule.overwrite,
             )
             status = "partial" if tree.failed_count else "succeeded"
@@ -467,11 +769,12 @@ def run_once(schedule_id: str) -> int:
                 port=device.port,
                 username=device.username,
                 local_path=schedule.source_path,
-                remote_dir=schedule.remote_dir.strip() or device.remote_dir,
+                remote_dir=target,
                 auth_method=device.auth_method,
                 password=password,
                 private_key_path=device.private_key_path or None,
                 known_hosts_path=known_hosts if known_hosts.is_file() else None,
+                cancel=cancel_event,
                 overwrite=schedule.overwrite,
             )
             status = "succeeded"
@@ -483,6 +786,19 @@ def run_once(schedule_id: str) -> int:
     except Exception:  # noqa: BLE001 - log and record, never crash silently
         logger.exception("定时任务 %s 执行异常", label)
         status = "failed"
+    finally:
+        if timer is not None:
+            timer.cancel()
+
+    if cleanup_root is not None and expired.is_set():
+        try:
+            removed = _cleanup_target(device, password, cleanup_root)
+            logger.info("时间段结束，已清理 %s 个远端临时文件：%s", removed, cleanup_root)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "时间段结束清理 %s 的远端临时文件失败：%s", cleanup_root, exc
+            )
+            status = "failed"
 
     save_run_result(schedule_id, status)
     if schedule.mode == "once":
@@ -523,7 +839,7 @@ class ScheduleLoop(threading.Thread):
             occurrence = due_at(schedule, current)
             if occurrence is None:
                 continue
-            if current - occurrence > DUE_GRACE:
+            if not schedule.time_window and current - occurrence > DUE_GRACE:
                 # Too late to fire automatically; the UI offers a manual re-run.
                 continue
             try:

@@ -14,6 +14,7 @@ from typing import Callable
 import paramiko
 
 from irecon.transfer.errors import TransferCancelled, TransferError
+from irecon.transfer.naming import validate_remote_name
 from irecon.transfer.remote import (
     classify_connection_error,
     connect_sftp,
@@ -196,7 +197,13 @@ def coerce_cancel(cancel: CancelCheck | threading.Event | None) -> CancelCheck:
     return cancel
 
 
-def _publish(sftp: paramiko.SFTPClient, partial_path: str, final_path: str, overwrite: bool) -> None:
+def _publish(
+    sftp: paramiko.SFTPClient,
+    partial_path: str,
+    final_path: str,
+    overwrite: bool,
+    replace_existing: bool = False,
+) -> None:
     if not overwrite and _stat_size(sftp, final_path) is not None:
         raise TransferError("远端目标文件已存在", code="target_exists")
 
@@ -206,10 +213,19 @@ def _publish(sftp: paramiko.SFTPClient, partial_path: str, final_path: str, over
             sftp.posix_rename(partial_path, final_path)
             return
         except (OSError, paramiko.SSHException, AttributeError) as exc:
-            raise TransferError(
-                "远端不支持安全的原子覆盖改名；原文件未删除，完整临时文件已保留",
-                code="publish_failed",
-            ) from exc
+            if not replace_existing:
+                raise TransferError(
+                    "远端不支持安全的原子覆盖改名；原文件未删除，完整临时文件已保留",
+                    code="publish_failed",
+                ) from exc
+            if _stat_size(sftp, final_path) is not None:
+                try:
+                    sftp.remove(final_path)
+                except (OSError, paramiko.SSHException) as remove_exc:
+                    raise TransferError(
+                        "无法替换远端已有文件；完整临时文件已保留",
+                        code="publish_failed",
+                    ) from remove_exc
 
     try:
         sftp.rename(partial_path, final_path)
@@ -227,17 +243,20 @@ def upload_one(
     cancel_check: CancelCheck | None = None,
     overwrite: bool = False,
     verify_progress: ProgressCallback | None = None,
+    remote_name: str | None = None,
+    replace_existing: bool = False,
 ) -> TransferResult:
     """Upload one local file over an existing session.
 
     ``remote_dir`` must already exist; the directory transfer creates parents
     once and then reuses the session for every file. New files are hashed while
     streaming and checked by remote length; resumed files get a full two-sided
-    SHA-256 check.
+    SHA-256 check. ``remote_name`` optionally renames the target file.
     """
     check = cancel_check or (lambda: False)
     base_dir = remote_dir.rstrip("/") or "/"
-    final_path = posixpath.join(base_dir, source_path.name)
+    final_name = validate_remote_name(remote_name) if remote_name is not None else source_path.name
+    final_path = posixpath.join(base_dir, final_name)
     partial_path = final_path + ".irecon.part"
     initial_signature = _source_signature(source_path)
     total = initial_signature[0]
@@ -324,7 +343,7 @@ def upload_one(
         raise TransferError(
             "本地文件在提交前发生变化；已保留远端临时文件", code="local_changed"
         )
-    _publish(sftp, partial_path, final_path, overwrite)
+    _publish(sftp, partial_path, final_path, overwrite, replace_existing)
     if progress:
         progress(total, total)
     return TransferResult(source_path, final_path, total, source_hash, offset)
@@ -346,12 +365,16 @@ def upload_file(
     verify_progress: ProgressCallback | None = None,
     cancel: CancelCheck | threading.Event | None = None,
     overwrite: bool = False,
+    remote_name: str | None = None,
+    replace_existing: bool = False,
     client_factory: Callable[[], paramiko.SSHClient] = paramiko.SSHClient,
 ) -> TransferResult:
     """Upload one file, resuming ``.irecon.part`` and verifying resumed files.
 
     New uploads are hashed while streaming and length-checked remotely; files
     resumed from an earlier session are verified with SHA-256 on both sides.
+    ``replace_existing`` allows a non-atomic delete-then-rename fallback for
+    generated companion files when the server lacks ``posix_rename``.
 
     Unknown host keys are rejected. Use ``known_hosts_path`` to specify the
     trust database; provisioning a new host key requires a separate explicit
@@ -393,6 +416,8 @@ def upload_file(
             cancel_check=cancel_check,
             overwrite=overwrite,
             verify_progress=verify_progress,
+            remote_name=remote_name,
+            replace_existing=replace_existing,
         )
     except TransferCancelled:
         raise

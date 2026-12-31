@@ -58,6 +58,7 @@ import {
   sendBlockReason,
   sendQueue,
   setDestinationTarget,
+  settings,
   tasks,
   usbCapacityError,
   usbDrives,
@@ -171,7 +172,13 @@ function openPicker(mode: 'file' | 'folder', multiple: boolean, title: string) {
     }
     return
   }
-  picker.value = { mode, multiple, title }
+  picker.value = {
+    mode,
+    multiple,
+    title,
+    initialPath: settings.transferRoot,
+    rootPath: settings.transferRoot,
+  }
 }
 
 function chooseFile() {
@@ -573,6 +580,12 @@ async function ejectUsbAt(path?: string) {
           <span v-if="selectedTask.result.sha256">校验值：<code>{{ selectedTask.result.sha256 }}</code></span>
           <span v-if="selectedTask.result.resumed_from">从上次中断处继续（已传 {{ formatBytes(selectedTask.result.resumed_from) }}）</span>
         </template>
+        <span v-if="selectedTask.result.companion?.remote_path">
+          附带 DICOM 信息：<code>{{ selectedTask.result.companion.remote_path }}</code>
+        </span>
+        <span v-if="selectedTask.result.companion?.error" class="failure-line">
+          附带 DICOM 信息失败：{{ selectedTask.result.companion.error }}
+        </span>
         <button
           v-if="isUsbTask(selectedTask)"
           class="inline-action"
